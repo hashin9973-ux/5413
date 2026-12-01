@@ -33,8 +33,10 @@
 // brain/ stores versioned immutable model artifacts, registries and active
 // manifests. memory/ stores the append-only, checksummed experience journal.
 // Defaults: four held-out transitions + four training transitions before the
-// first model evaluation; retrain every 32 additional transitions. Candidate
-// models are evaluated on a separate, fixed holdout set before promotion.
+// first model evaluation; retrain every 32 additional transitions. If no model
+// has passed validation yet, it retries training as new transitions arrive.
+// Candidate models are evaluated on a separate, fixed holdout set before
+// promotion. Core statistical and contextual model implementations stay intact.
 //
 // The complete 29-module engine, public API and seven original demos remain
 // embedded below. The host layer is an adapter, not a replacement for the core.
@@ -25592,7 +25594,8 @@ pub mod host {
                     value.to_owned()
                 }
                 None => format!(
-                    "auto-{}-{}",
+                    "auto-{}-{}-{}",
+                    std::process::id(),
                     now,
                     REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
                 ),
@@ -25621,11 +25624,11 @@ pub mod host {
                 let last_state = self.journal.records().iter().rev()
                     .find(|record| record.episode_id == episode_key)
                     .and_then(|record| match &record.event {
-                        ExperienceEvent::Observation(frame) => Some(&frame.payload),
+                        ExperienceEvent::Observation(frame) => Some(frame.payload.clone()),
                         _ => None,
                     });
 
-                if last_state != Some(&before) {
+                if last_state.as_ref() != Some(&before) {
                     if last_state.is_some() {
                         self.journal.append_idempotent(
                             format!("{idempotency_prefix}/reset-start"),
@@ -25732,7 +25735,16 @@ pub mod host {
                 ));
             }
             if let Some(current) = manifest.as_ref() {
-                if sample_count.saturating_sub(last_trained) < self.config.retrain_interval {
+                let previous_registry = self
+                    .artifacts
+                    .load_model_registry(&registry_ref(scope, current.version))
+                    .map_err(|error| HostError::Artifact(error.to_string()))?;
+                let has_active_model = previous_registry
+                    .iter()
+                    .any(|record| record.status == ModelStatus::Active);
+                if has_active_model
+                    && sample_count.saturating_sub(last_trained) < self.config.retrain_interval
+                {
                     return Ok(training_status("current", sample_count, Some(current.version)));
                 }
             }
@@ -26166,8 +26178,9 @@ pub mod host {
 
         fn read_manifest(&self, scope: &str) -> Result<Option<ActiveManifest>, HostError> {
             // Two alternating slots retain the previous valid pointer while a
-            // newer one is replaced, including on platforms without rename-overwrite.
+            // newer one is replaced. Ignore one damaged slot if its peer remains valid.
             let mut latest: Option<ActiveManifest> = None;
+            let mut invalid_slot: Option<String> = None;
             for (slot, parity) in [("a", 1_u64), ("b", 0_u64)] {
                 let path = self.config.brain_dir.join(format!("active-{scope}-{slot}.manifest"));
                 let content = match fs::read_to_string(path) {
@@ -26175,28 +26188,43 @@ pub mod host {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(HostError::Io(error)),
                 };
-                if content.len() > 1024 {
-                    return Err(HostError::Artifact("brain manifest is too large".into()));
+                let parsed = (|| -> Result<ActiveManifest, String> {
+                    if content.len() > 1024 {
+                        return Err("brain manifest is too large".into());
+                    }
+                    let mut lines = content.lines();
+                    if lines.next() != Some(MANIFEST_MAGIC) {
+                        return Err("unsupported brain manifest".into());
+                    }
+                    let version = lines
+                        .next()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .filter(|value| *value > 0)
+                        .ok_or_else(|| "invalid brain manifest version".to_owned())?;
+                    let trained_samples = lines
+                        .next()
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .ok_or_else(|| "invalid brain training count".to_owned())?;
+                    if lines.next().is_some() || version % 2 != parity {
+                        return Err("brain manifest slot/version mismatch".into());
+                    }
+                    Ok(ActiveManifest { version, trained_samples })
+                })();
+
+                match parsed {
+                    Ok(candidate) => {
+                        if latest.as_ref().map_or(true, |current| candidate.version > current.version) {
+                            latest = Some(candidate);
+                        }
+                    }
+                    Err(message) => {
+                        invalid_slot.get_or_insert(message);
+                    }
                 }
-                let mut lines = content.lines();
-                if lines.next() != Some(MANIFEST_MAGIC) {
-                    return Err(HostError::Artifact("unsupported brain manifest".into()));
-                }
-                let version = lines
-                    .next()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .filter(|value| *value > 0)
-                    .ok_or_else(|| HostError::Artifact("invalid brain manifest version".into()))?;
-                let trained_samples = lines
-                    .next()
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .ok_or_else(|| HostError::Artifact("invalid brain training count".into()))?;
-                if lines.next().is_some() || version % 2 != parity {
-                    return Err(HostError::Artifact("brain manifest slot/version mismatch".into()));
-                }
-                let candidate = ActiveManifest { version, trained_samples };
-                if latest.as_ref().map_or(true, |current| candidate.version > current.version) {
-                    latest = Some(candidate);
+            }
+            if latest.is_none() {
+                if let Some(message) = invalid_slot {
+                    return Err(HostError::Artifact(message));
                 }
             }
             Ok(latest)
@@ -26218,13 +26246,19 @@ pub mod host {
                 "{MANIFEST_MAGIC}\n{}\n{}\n",
                 manifest.version, manifest.trained_samples
             );
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
+            let write_result = (|| -> io::Result<()> {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temporary)?;
+                file.write_all(content.as_bytes())?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(error) = write_result {
+                let _ = fs::remove_file(&temporary);
+                return Err(HostError::Io(error));
+            }
 
             // The opposite slot still retains the previous committed pointer.
             if destination.exists() {
@@ -26714,7 +26748,10 @@ pub mod host {
             None => Ok(None),
             Some(DataValue::Integer(value)) if *value >= 0 => Ok(Some(*value as u64)),
             Some(DataValue::Number(value))
-                if value.is_finite() && *value >= 0.0 && value.fract() == 0.0 =>
+                if value.is_finite()
+                    && *value >= 0.0
+                    && *value < u64::MAX as f64
+                    && value.fract() == 0.0 =>
             {
                 Ok(Some(*value as u64))
             }
@@ -27239,6 +27276,26 @@ pub mod host {
             assert_eq!(samples[0].after.get("x").and_then(DataValue::as_f64), Some(1.0));
             assert_eq!(samples[1].before.get("x").and_then(DataValue::as_f64), Some(100.0));
             assert_eq!(samples[1].after.get("x").and_then(DataValue::as_f64), Some(101.0));
+            drop(host);
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn state_discontinuity_creates_a_reset_boundary() {
+            let root = test_root("state-reset");
+            let config = HostConfig::new(root.join("brain"), root.join("memory"));
+            let mut host = Host::open(config).unwrap();
+            let first = r#"{"op":"learn","environment":"reset-test","session":"s","episode":"e","request_id":"one","input":{"before":{"x":0},"action":{"id":"move"},"after":{"x":1}}}"#;
+            let second = r#"{"op":"learn","environment":"reset-test","session":"s","episode":"e","request_id":"two","input":{"before":{"x":10},"action":{"id":"move"},"after":{"x":11}}}"#;
+            host.handle_json(first).unwrap();
+            host.handle_json(second).unwrap();
+            let scope = scope_key("reset-test", "1");
+            let samples = extract_host_scope_samples(host.journal.records(), &scope);
+            assert_eq!(samples.len(), 2);
+            assert_eq!(samples[0].before.get("x").and_then(DataValue::as_f64), Some(0.0));
+            assert_eq!(samples[0].after.get("x").and_then(DataValue::as_f64), Some(1.0));
+            assert_eq!(samples[1].before.get("x").and_then(DataValue::as_f64), Some(10.0));
+            assert_eq!(samples[1].after.get("x").and_then(DataValue::as_f64), Some(11.0));
             drop(host);
             fs::remove_dir_all(root).unwrap();
         }
