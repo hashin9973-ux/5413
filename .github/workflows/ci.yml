@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - "foundation/**"
+      - "single-script-*"
   pull_request:
   workflow_dispatch:
 
@@ -23,6 +24,21 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - name: Compile standalone 5413 runtime
+        run: rustc --edition=2021 -O 5413.rs -o 5413
+
+      - name: Test standalone 5413 runtime
+        run: |
+          rustc --edition=2021 --test 5413.rs -o 5413-tests
+          ./5413-tests
+
+      - name: Smoke-test JSON Lines host interface
+        run: |
+          printf '%s\n' '{"op":"status"}' | ./5413 \
+            --brain "$RUNNER_TEMP/5413-brain" \
+            --memory "$RUNNER_TEMP/5413-memory" |
+            grep -F '"op":"status"'
 
       - name: Check formatting
         run: cargo fmt --all -- --check

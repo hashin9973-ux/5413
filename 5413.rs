@@ -1,16 +1,55 @@
-// 5413 — standalone, single-file Rust build
+// 5413 — Universal Adaptive Runtime (single-file Rust edition)
 //
-// Embeds every engine-core module, the complete public crate API, and all
-// seven original demos. The autonomous research cycle runs by default.
+// Integration contract: JSON input -> durable brain/ + memory/ -> JSON output.
 //
-// Build: rustc --edition=2021 -O 5413.rs -o 5413
-// Run:   ./5413 [demo]
-// Help:  ./5413 --help
-// Tests: rustc --edition=2021 --test 5413.rs -o 5413-tests && ./5413-tests
+// Standalone build:
+//   rustc --edition=2021 -O 5413.rs -o 5413
+//   ./5413 --brain ./brain --memory ./memory
 //
-// Demos: autonomous-research, active-exploration, experience-journal,
-//        finite-state, representation-discovery, simulator, world-model
-// No third-party crates are required. Rust 1.74+ is the project baseline.
+// With no command, 5413 runs as a persistent JSON Lines process. Send one JSON
+// request per line; receive one JSON response per line. Empty lines are ignored.
+// stdout is protocol output; diagnostics are written to stderr.
+//
+// Reusable Rust API:
+//   let mut host = host::Host::open(host::HostConfig::new("brain", "memory"))?;
+//   let response_json = host.handle_json(request_json)?;
+//
+// Learn (submit one completed transition; reuse request_id when retrying):
+//   {"op":"learn","environment":"my-game","session":"main","episode":"level-1",
+//    "request_id":"turn-0001","input":{"before":{"x":0.0,"hp":100.0},
+//    "action":{"id":"move","args":{"dx":1.0}},
+//    "after":{"x":1.0,"hp":100.0},"completed":true}}
+//
+// Decide (receive a ranked action proposal):
+//   {"op":"decide","environment":"my-game","input":{"state":{"x":1.0,"hp":100.0},
+//    "actions":[{"id":"move","args":{"dx":1.0},"risk":"reversible","cost":1.0},
+//    {"id":"wait","risk":"read_only"}]},
+//    "objective":{"weights":{"x":1.0,"hp":0.2}}}
+//
+// The host application executes the returned proposal. 5413 does not directly
+// mutate game/software state or perform external side effects. Irreversible
+// actions are blocked by default and require explicit policy opt-in.
+//
+// brain/ stores versioned immutable model artifacts, registries and active
+// manifests. memory/ stores the append-only, checksummed experience journal.
+// Defaults: four held-out transitions + four training transitions before the
+// first model evaluation; retrain every 32 additional transitions. Candidate
+// models are evaluated on a separate, fixed holdout set before promotion.
+//
+// The complete 29-module engine, public API and seven original demos remain
+// embedded below. The host layer is an adapter, not a replacement for the core.
+//
+// Tests:
+//   rustc --edition=2021 --test 5413.rs -o 5413-tests && ./5413-tests
+//
+// Legacy demos:
+//   ./5413 simulator
+//   ./5413 finite-state
+//   ./5413 representation-discovery
+//   ./5413 experience-journal
+//   ./5413 world-model
+//   ./5413 active-exploration
+//   ./5413 autonomous-research
 
 #![forbid(unsafe_code)]
 
@@ -25271,20 +25310,2059 @@ pub mod demos {
 }
 
 
-// ---- executable entry point ----
-fn main() {
-    let demo = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "autonomous-research".to_owned());
 
-    if demo == "--help" || demo == "-h" {
-        println!(
-            "5413 — adaptive learning runtime\n\nUsage:\n  ./5413 [demo]\n\nDemos:\n  autonomous-research (default)\n  active-exploration\n  experience-journal\n  finite-state\n  representation-discovery\n  simulator\n  world-model\n\nBuild:\n  rustc --edition=2021 -O 5413.rs -o 5413\n\nTests:\n  rustc --edition=2021 --test 5413.rs -o 5413-tests && ./5413-tests"
-        );
-        return;
+// ---- universal host integration layer ----
+// ---- universal host boundary ----
+//
+// The host layer deliberately does not execute application actions.
+// The embedding game/software owns effects, permissions, clocks and state.
+// It sends completed transitions to "learn" and receives proposals from
+// "decide". This keeps the engine environment-independent and fail-closed.
+
+pub mod host {
+    use crate::action::{
+        ActionAuthorizationPolicy, ActionAuthorizer, ActionDescriptor, ActionProposal, ActionRisk,
+    };
+    use crate::benchmark::ScoreDirection;
+    use crate::environment::{ActionOutcome, EnvironmentDescriptor, ObservationFrame};
+    use crate::experience::ExperienceEvent;
+    use crate::experience_journal::ExperienceJournal;
+    use crate::experiment_selection::{
+        rank_model_disagreement_actions, ModelExplorationCandidate, ModelExplorationPolicy,
+    };
+    use crate::learning::TransitionSample;
+    use crate::model_artifact::ModelArtifactStore;
+    use crate::model_registry::{
+        ModelCandidateSpec, ModelEvaluation as RegistryEvaluation, ModelPromotionPolicy,
+        ModelRegistry, ModelRegistryError, ModelStatus,
+    };
+    use crate::schema::SchemaDefinition;
+    use crate::value::DataValue;
+    use crate::world_model::{
+        evaluate_model, ActionDeltaModel, ContextualLinearModel, EnsembleWorldModel,
+        PredictiveModel,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub const PROTOCOL_VERSION: u64 = 1;
+    pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+    const JSON_MAX_DEPTH: usize = 128;
+    const JSON_MAX_ITEMS: usize = 100_000;
+    const HOLDOUT_TRANSITIONS: usize = 4;
+    const MANIFEST_MAGIC: &str = "5413-HOST-BRAIN/1";
+    static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone, Debug)]
+    pub struct HostConfig {
+        pub brain_dir: PathBuf,
+        pub memory_dir: PathBuf,
+        pub minimum_training_samples: usize,
+        pub retrain_interval: usize,
+        pub maximum_training_samples: usize,
     }
 
-    let result: Result<(), Box<dyn std::error::Error>> = match demo.as_str() {
+    impl HostConfig {
+        pub fn new(brain_dir: impl Into<PathBuf>, memory_dir: impl Into<PathBuf>) -> Self {
+            Self {
+                brain_dir: brain_dir.into(),
+                memory_dir: memory_dir.into(),
+                minimum_training_samples: 4,
+                retrain_interval: 32,
+                maximum_training_samples: 20_000,
+            }
+        }
+    }
+
+    impl Default for HostConfig {
+        fn default() -> Self {
+            Self::new("brain", "memory")
+        }
+    }
+
+    #[derive(Debug)]
+    pub enum HostError {
+        Io(io::Error),
+        InvalidInput(String),
+        Journal(String),
+        Artifact(String),
+        Model(String),
+        Registry(String),
+        LockHeld(PathBuf),
+    }
+
+    impl std::fmt::Display for HostError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Io(error) => write!(f, "I/O error: {error}"),
+                Self::InvalidInput(message) => write!(f, "invalid request: {message}"),
+                Self::Journal(message) => write!(f, "memory journal error: {message}"),
+                Self::Artifact(message) => write!(f, "brain artifact error: {message}"),
+                Self::Model(message) => write!(f, "model error: {message}"),
+                Self::Registry(message) => write!(f, "model registry error: {message}"),
+                Self::LockHeld(path) => write!(
+                    f,
+                    "another 5413 host may be using {}. Confirm no host process is running before removing this stale lock",
+                    path.display()
+                ),
+            }
+        }
+    }
+
+    impl std::error::Error for HostError {}
+
+    impl From<io::Error> for HostError {
+        fn from(value: io::Error) -> Self {
+            Self::Io(value)
+        }
+    }
+
+    struct HostLocks {
+        paths: Vec<PathBuf>,
+        files: Vec<File>,
+    }
+
+    impl HostLocks {
+        fn acquire(directories: &[PathBuf]) -> Result<Self, HostError> {
+            let mut canonical = BTreeSet::new();
+            for directory in directories {
+                canonical.insert(fs::canonicalize(directory)?);
+            }
+            let mut locks = Self {
+                paths: Vec::new(),
+                files: Vec::new(),
+            };
+            for directory in canonical {
+                let path = directory.join(".5413-host.lock");
+                let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(HostError::LockHeld(path));
+                    }
+                    Err(error) => return Err(HostError::Io(error)),
+                };
+                // Register ownership before fallible writes so Drop always
+                // removes a lock file created by this acquisition attempt.
+                locks.paths.push(path);
+                locks.files.push(file);
+                let owned = locks.files.last_mut().expect("just inserted lock file");
+                writeln!(owned, "pid={}", std::process::id())?;
+                owned.sync_all()?;
+            }
+            Ok(locks)
+        }
+    }
+
+    impl Drop for HostLocks {
+        fn drop(&mut self) {
+            self.files.clear();
+            for path in &self.paths {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct ActiveManifest {
+        version: u64,
+        trained_samples: usize,
+    }
+
+    pub struct Host {
+        config: HostConfig,
+        _locks: HostLocks,
+        journal: ExperienceJournal,
+        artifacts: ModelArtifactStore,
+    }
+
+    impl Host {
+        pub fn open(config: HostConfig) -> Result<Self, HostError> {
+            if config.minimum_training_samples == 0
+                || config.retrain_interval == 0
+                || config.maximum_training_samples < config.minimum_training_samples
+            {
+                return Err(HostError::InvalidInput(
+                    "invalid host training configuration".to_owned(),
+                ));
+            }
+
+            fs::create_dir_all(&config.brain_dir)?;
+            fs::create_dir_all(&config.memory_dir)?;
+            let locks = HostLocks::acquire(&[config.brain_dir.clone(), config.memory_dir.clone()])?;
+
+            let journal = ExperienceJournal::open(config.memory_dir.join("experience.5413"))
+                .map_err(|error| HostError::Journal(error.to_string()))?;
+            let artifacts = ModelArtifactStore::open(config.brain_dir.join("artifacts.5413"))
+                .map_err(|error| HostError::Artifact(error.to_string()))?;
+
+            Ok(Self {
+                config,
+                _locks: locks,
+                journal,
+                artifacts,
+            })
+        }
+
+        pub fn brain_dir(&self) -> &Path {
+            &self.config.brain_dir
+        }
+
+        pub fn memory_dir(&self) -> &Path {
+            &self.config.memory_dir
+        }
+
+        pub fn handle_json(&mut self, json: &str) -> Result<String, HostError> {
+            let request = parse_json(json)?;
+            let response = self.handle(request)?;
+            stringify_json(&response)
+        }
+
+        pub fn handle(&mut self, request: DataValue) -> Result<DataValue, HostError> {
+            let object = request
+                .as_object()
+                .ok_or_else(|| HostError::InvalidInput("request must be a JSON object".into()))?;
+            let op = required_text(object, "op")?;
+            match op {
+                "learn" => self.learn(object),
+                "decide" => self.decide(object),
+                "status" => self.status(object),
+                "help" => Ok(help_value()),
+                other => Err(HostError::InvalidInput(format!(
+                    "unknown op '{other}'; supported ops are help, status, learn, decide"
+                ))),
+            }
+        }
+
+        fn learn(
+            &mut self,
+            request: &BTreeMap<String, DataValue>,
+        ) -> Result<DataValue, HostError> {
+            let environment = required_text(request, "environment")?.to_owned();
+            let environment_version = optional_text(request, "environment_version")?.unwrap_or("1")
+                .to_owned();
+            let session = optional_text(request, "session")?.unwrap_or("default").to_owned();
+            let episode = optional_text(request, "episode")?.unwrap_or("default").to_owned();
+            validate_identifier("environment", &environment, 80)?;
+            validate_identifier("environment_version", &environment_version, 24)?;
+            validate_identifier("session", &session, 128)?;
+            validate_identifier("episode", &episode, 128)?;
+
+            let input = required_object(request, "input")?;
+            let before = required_value(input, "before")?.clone();
+            let after = required_value(input, "after")?.clone();
+            if before.as_object().is_none() || after.as_object().is_none() {
+                return Err(HostError::InvalidInput(
+                    "input.before and input.after must be JSON objects".into(),
+                ));
+            }
+            before
+                .validate_finite()
+                .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+            after
+                .validate_finite()
+                .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+
+            let action_object = required_object(input, "action")?;
+            let action_id = required_text(action_object, "id")?.to_owned();
+            validate_identifier("action id", &action_id, 128)?;
+            let arguments = action_object
+                .get("args")
+                .cloned()
+                .unwrap_or_else(|| DataValue::Object(BTreeMap::new()));
+            if arguments.as_object().is_none() {
+                return Err(HostError::InvalidInput(
+                    "input.action.args must be a JSON object".into(),
+                ));
+            }
+            arguments
+                .validate_finite()
+                .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+            let completed = optional_bool(input, "completed")?.unwrap_or(true);
+            let feedback = input.get("feedback").cloned().unwrap_or(DataValue::Null);
+
+            let explicit_request_id = optional_text(request, "request_id")?;
+            let now = now_millis();
+            let request_id = match explicit_request_id {
+                Some(value) => {
+                    validate_identifier("request_id", value, 256)?;
+                    value.to_owned()
+                }
+                None => format!(
+                    "auto-{}-{}",
+                    now,
+                    REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+                ),
+            };
+            let timestamp = optional_u64(request, "timestamp_ms")?.unwrap_or(if explicit_request_id.is_some() { 0 } else { now });
+
+            let scope_key = scope_key(&environment, &environment_version);
+            let episode_key = format!(
+                "host/{scope_key}/{}/{}",
+                hex_encode(session.as_bytes()),
+                hex_encode(episode.as_bytes())
+            );
+            let idempotency_prefix = format!(
+                "host/{scope_key}/{}/{}",
+                hex_encode(session.as_bytes()),
+                hex_encode(format!("{episode}/{request_id}").as_bytes())
+            );
+            let proposal_key = format!("{idempotency_prefix}/proposal");
+            let replay = self.journal.has_idempotency_key(&proposal_key);
+
+            // The journal reconstruction contract expects one observation before
+            // each new action and one after it. Do not duplicate the pre-action
+            // frame when it is already the preceding transition's post-state.
+            // A discontinuity is explicitly marked as a reset boundary.
+            if !replay {
+                let last_state = self.journal.records().iter().rev()
+                    .find(|record| record.episode_id == episode_key)
+                    .and_then(|record| match &record.event {
+                        ExperienceEvent::Observation(frame) => Some(&frame.payload),
+                        _ => None,
+                    });
+
+                if last_state != Some(&before) {
+                    if last_state.is_some() {
+                        self.journal.append_idempotent(
+                            format!("{idempotency_prefix}/reset-start"),
+                            episode_key.clone(),
+                            ExperienceEvent::EnvironmentResetStarted {
+                                previous_episode_id: episode_key.clone(),
+                            },
+                        ).map_err(|error| HostError::Journal(error.to_string()))?;
+                        self.journal.append_idempotent(
+                            format!("{idempotency_prefix}/reset-complete"),
+                            episode_key.clone(),
+                            ExperienceEvent::EnvironmentResetCompleted {
+                                previous_episode_id: episode_key.clone(),
+                                new_episode_id: episode_key.clone(),
+                            },
+                        ).map_err(|error| HostError::Journal(error.to_string()))?;
+                    }
+
+                    let before_frame = observation(
+                        &environment,
+                        &session,
+                        &episode_key,
+                        stable_hash(format!("{request_id}/before").as_bytes()),
+                        timestamp,
+                        before,
+                    );
+                    self.journal.append_idempotent(
+                        format!("{idempotency_prefix}/before"),
+                        episode_key.clone(),
+                        ExperienceEvent::Observation(before_frame),
+                    ).map_err(|error| HostError::Journal(error.to_string()))?;
+                }
+            }
+
+            let after_frame = observation(
+                &environment,
+                &session,
+                &episode_key,
+                stable_hash(format!("{request_id}/after").as_bytes()),
+                timestamp,
+                after,
+            );
+            let outcome = ActionOutcome {
+                action_id: action_id.clone(),
+                completed,
+                observations: Vec::new(),
+                feedback,
+            };
+            let events = [
+                ("proposal", ExperienceEvent::ActionProposed {
+                    action_id: action_id.clone(),
+                    arguments,
+                }),
+                ("completion", ExperienceEvent::ActionCompleted(outcome)),
+                ("after", ExperienceEvent::Observation(after_frame)),
+            ];
+            for (suffix, event) in events {
+                self.journal
+                    .append_idempotent(
+                        format!("{idempotency_prefix}/{suffix}"),
+                        episode_key.clone(),
+                        event,
+                    )
+                    .map_err(|error| HostError::Journal(error.to_string()))?;
+            }
+
+            let samples = extract_host_scope_samples(self.journal.records(), &scope_key);
+            let training = self.maybe_train(
+                &environment,
+                &environment_version,
+                &scope_key,
+                samples.len(),
+            )?;
+
+            Ok(DataValue::object([
+                ("ok".into(), DataValue::Bool(true)),
+                ("op".into(), DataValue::Text("learn".into())),
+                ("request_id".into(), DataValue::Text(request_id)),
+                ("completed".into(), DataValue::Bool(completed)),
+                ("transitions_seen".into(), DataValue::Integer(samples.len() as i64)),
+                ("journal_events".into(), DataValue::Integer(self.journal.len() as i64)),
+                ("training".into(), training),
+            ]))
+        }
+
+        fn maybe_train(
+            &mut self,
+            environment: &str,
+            environment_version: &str,
+            scope: &str,
+            sample_count: usize,
+        ) -> Result<DataValue, HostError> {
+            let manifest = self.read_manifest(scope)?;
+            let last_trained = manifest.as_ref().map(|value| value.trained_samples).unwrap_or(0);
+            let minimum_total = HOLDOUT_TRANSITIONS
+                .checked_add(self.config.minimum_training_samples)
+                .ok_or_else(|| HostError::InvalidInput("training sample limit overflow".into()))?;
+
+            if sample_count < minimum_total {
+                return Ok(training_status(
+                    "warming_up",
+                    sample_count,
+                    manifest.as_ref().map(|value| value.version),
+                ));
+            }
+            if let Some(current) = manifest.as_ref() {
+                if sample_count.saturating_sub(last_trained) < self.config.retrain_interval {
+                    return Ok(training_status("current", sample_count, Some(current.version)));
+                }
+            }
+
+            let samples = extract_host_scope_samples(self.journal.records(), scope);
+            if samples.len() != sample_count {
+                return Err(HostError::Journal(
+                    "reconstructed transition count changed during training".into(),
+                ));
+            }
+            let validation = &samples[..HOLDOUT_TRANSITIONS];
+            let training_all = &samples[HOLDOUT_TRANSITIONS..];
+            let training_start = training_all
+                .len()
+                .saturating_sub(self.config.maximum_training_samples);
+            let training = &training_all[training_start..];
+            if training.len() < self.config.minimum_training_samples {
+                return Ok(training_status(
+                    "warming_up",
+                    sample_count,
+                    manifest.as_ref().map(|value| value.version),
+                ));
+            }
+
+            let training_dataset_id = format!(
+                "host/{scope}/training/{}",
+                sample_count
+            );
+            let evaluation_dataset_id = format!("host/{scope}/holdout/v1");
+            let mut registry = match manifest.as_ref() {
+                Some(active) => self
+                    .artifacts
+                    .load_model_registry(&registry_ref(scope, active.version))
+                    .map_err(|error| HostError::Artifact(error.to_string()))?,
+                None => ModelRegistry::default(),
+            };
+
+            let policy = ModelPromotionPolicy {
+                minimum_evaluation_samples: 2,
+                minimum_improvement: 0.000_001,
+                resource_cost_weight: 0.0,
+                require_calibrated_uncertainty: false,
+            };
+            let mut promoted = 0usize;
+            let mut candidates = 0usize;
+
+            let delta_id = format!("5413/{scope}/action-delta");
+            let delta_version = next_available_model_version(
+                &registry, &self.artifacts, scope, "action-delta", &delta_id
+            )?;
+            let mut delta = ActionDeltaModel::new(delta_id.clone(), delta_version)
+                .map_err(|error| HostError::Model(error.to_string()))?;
+            delta
+                .fit(&training_dataset_id, training)
+                .map_err(|error| HostError::Model(error.to_string()))?;
+            if let Some(evaluation) = evaluate_candidate(
+                &delta,
+                &evaluation_dataset_id,
+                validation,
+            )? {
+                let reference = model_ref(scope, "action-delta", delta_version);
+                self.artifacts
+                    .put_model(&reference, &delta)
+                    .map_err(|error| HostError::Artifact(error.to_string()))?;
+                candidates += 1;
+                if register_and_promote(
+                    &mut registry,
+                    &delta_id,
+                    delta_version,
+                    &reference,
+                    environment,
+                    environment_version,
+                    &training_dataset_id,
+                    evaluation,
+                    policy,
+                )? {
+                    promoted += 1;
+                }
+            }
+
+            let contextual_id = format!("5413/{scope}/contextual-linear");
+            let contextual_version = next_available_model_version(
+                &registry, &self.artifacts, scope, "contextual-linear", &contextual_id
+            )?;
+            let mut contextual = ContextualLinearModel::new(
+                contextual_id.clone(),
+                contextual_version,
+                1e-6,
+            )
+            .map_err(|error| HostError::Model(error.to_string()))?;
+            if contextual.fit(&training_dataset_id, training).is_ok() {
+                if let Some(evaluation) = evaluate_candidate(
+                    &contextual,
+                    &evaluation_dataset_id,
+                    validation,
+                )? {
+                    let reference =
+                        model_ref(scope, "contextual-linear", contextual_version);
+                    self.artifacts
+                        .put_model(&reference, &contextual)
+                        .map_err(|error| HostError::Artifact(error.to_string()))?;
+                    candidates += 1;
+                    if register_and_promote(
+                        &mut registry,
+                        &contextual_id,
+                        contextual_version,
+                        &reference,
+                        environment,
+                        environment_version,
+                        &training_dataset_id,
+                        evaluation,
+                        policy,
+                    )? {
+                        promoted += 1;
+                    }
+                }
+            }
+
+            let mut registry_version = manifest
+                .as_ref()
+                .map(|value| value.version)
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| HostError::Artifact("registry version exhausted".into()))?;
+            while self.artifacts.get(&registry_ref(scope, registry_version)).is_some() {
+                registry_version = registry_version
+                    .checked_add(1)
+                    .ok_or_else(|| HostError::Artifact("registry version exhausted".into()))?;
+            }
+            let reference = registry_ref(scope, registry_version);
+            self.artifacts
+                .put_model_registry(&reference, &registry)
+                .map_err(|error| HostError::Artifact(error.to_string()))?;
+            self.write_manifest(
+                scope,
+                &ActiveManifest {
+                    version: registry_version,
+                    trained_samples: sample_count,
+                },
+            )?;
+
+            let active_count = registry
+                .iter()
+                .filter(|record| record.status == ModelStatus::Active)
+                .count();
+            if active_count == 0 {
+                return Ok(training_status(
+                    "awaiting_validation",
+                    sample_count,
+                    manifest.as_ref().map(|value| value.version),
+                ));
+            }
+            Ok(DataValue::object([
+                ("status".into(), DataValue::Text("trained".into())),
+                ("registry_version".into(), DataValue::Integer(registry_version as i64)),
+                ("samples".into(), DataValue::Integer(sample_count as i64)),
+                ("training_samples".into(), DataValue::Integer(training.len() as i64)),
+                ("held_out_samples".into(), DataValue::Integer(validation.len() as i64)),
+                ("candidates".into(), DataValue::Integer(candidates as i64)),
+                ("promoted".into(), DataValue::Integer(promoted as i64)),
+                ("active_models".into(), DataValue::Integer(active_count as i64)),
+            ]))
+        }
+
+        fn decide(
+            &mut self,
+            request: &BTreeMap<String, DataValue>,
+        ) -> Result<DataValue, HostError> {
+            let environment = required_text(request, "environment")?.to_owned();
+            let environment_version = optional_text(request, "environment_version")?.unwrap_or("1")
+                .to_owned();
+            validate_identifier("environment", &environment, 128)?;
+            validate_identifier("environment_version", &environment_version, 64)?;
+            let input = required_object(request, "input")?;
+            let state = required_value(input, "state")?.clone();
+            if state.as_object().is_none() {
+                return Err(HostError::InvalidInput("input.state must be a JSON object".into()));
+            }
+            state
+                .validate_finite()
+                .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+
+            let actions_value = required_value(input, "actions")?;
+            let action_values = match actions_value {
+                DataValue::Sequence(values) if !values.is_empty() => values,
+                _ => {
+                    return Err(HostError::InvalidInput(
+                        "input.actions must be a non-empty array".into(),
+                    ))
+                }
+            };
+
+            let mut descriptors = Vec::with_capacity(action_values.len());
+            let mut candidates = Vec::with_capacity(action_values.len());
+            for item in action_values {
+                let action = item.as_object().ok_or_else(|| {
+                    HostError::InvalidInput("each action candidate must be an object".into())
+                })?;
+                let id = required_text(action, "id")?.to_owned();
+                validate_identifier("action id", &id, 128)?;
+                let arguments = action
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| DataValue::Object(BTreeMap::new()));
+                if arguments.as_object().is_none() {
+                    return Err(HostError::InvalidInput(format!(
+                        "arguments for action '{id}' must be an object"
+                    )));
+                }
+                arguments
+                    .validate_finite()
+                    .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+                let risk = parse_risk(optional_text(action, "risk")?.unwrap_or("reversible"))?;
+                let cost = optional_number(action, "cost")?.unwrap_or(0.0);
+                if !cost.is_finite() || cost < 0.0 {
+                    return Err(HostError::InvalidInput(format!(
+                        "cost for action '{id}' must be a finite, non-negative number"
+                    )));
+                }
+                descriptors.push(ActionDescriptor {
+                    id: id.clone(),
+                    arguments: SchemaDefinition {
+                        id: format!("host-args-{id}"),
+                        version: 1,
+                        fields: Vec::new(),
+                        allow_additional_fields: true,
+                    },
+                    risk,
+                });
+                candidates.push(ModelExplorationCandidate {
+                    id: id.clone(),
+                    action: ActionProposal {
+                        action_id: id,
+                        arguments,
+                    },
+                    resource_cost: cost,
+                });
+            }
+
+            let descriptor = EnvironmentDescriptor {
+                id: environment.clone(),
+                version: environment_version.clone(),
+                observation_schemas: vec![SchemaDefinition {
+                    id: "host-json-state".into(),
+                    version: 1,
+                    fields: Vec::new(),
+                    allow_additional_fields: true,
+                }],
+                actions: descriptors,
+                supports_reset: false,
+            };
+            descriptor
+                .validate()
+                .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+
+            let scope = scope_key(&environment, &environment_version);
+            let samples = extract_host_scope_samples(self.journal.records(), &scope);
+            let manifest = self.read_manifest(&scope)?;
+            let Some(manifest) = manifest else {
+                return Ok(warming_up_response(samples.len()));
+            };
+            let registry_reference = registry_ref(&scope, manifest.version);
+            let registry = self
+                .artifacts
+                .load_model_registry(&registry_reference)
+                .map_err(|error| HostError::Artifact(error.to_string()))?;
+            let active_count = registry
+                .iter()
+                .filter(|record| {
+                    record.status == ModelStatus::Active
+                        && record.spec.environment_id == environment
+                        && record.spec.environment_version == environment_version
+                })
+                .count();
+            if active_count == 0 {
+                return Ok(warming_up_response(samples.len()));
+            }
+            let ensemble = self
+                .artifacts
+                .load_active_ensemble(&registry, &environment, &environment_version)
+                .map_err(|error| HostError::Artifact(error.to_string()))?;
+
+            let policy_object = match request.get("policy") {
+                None => None,
+                Some(value) => Some(value.as_object().ok_or_else(|| {
+                    HostError::InvalidInput("policy must be an object".into())
+                })?),
+            };
+            let mut policy = ModelExplorationPolicy::default();
+            if let Some(values) = policy_object {
+                policy.maximum_resource_cost =
+                    optional_number(values, "maximum_resource_cost")?.unwrap_or(policy.maximum_resource_cost);
+                policy.maximum_action_risk = parse_risk(
+                    optional_text(values, "maximum_action_risk")?.unwrap_or("reversible"),
+                )?;
+                policy.task_utility_weight =
+                    optional_number(values, "task_utility_weight")?.unwrap_or(policy.task_utility_weight);
+                policy.disagreement_weight =
+                    optional_number(values, "disagreement_weight")?.unwrap_or(policy.disagreement_weight);
+                policy.resource_cost_weight =
+                    optional_number(values, "resource_cost_weight")?.unwrap_or(policy.resource_cost_weight);
+                policy.risk_weight =
+                    optional_number(values, "risk_weight")?.unwrap_or(policy.risk_weight);
+            }
+            policy
+                .validate()
+                .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+
+            let weights = parse_objective_weights(request.get("objective"))?;
+            let utility = |candidate_state: &DataValue| -> f64 {
+                weights
+                    .iter()
+                    .map(|(field, weight)| {
+                        candidate_state
+                            .get(field)
+                            .and_then(DataValue::as_f64)
+                            .unwrap_or(0.0)
+                            * weight
+                    })
+                    .sum()
+            };
+            let authorizer = ActionAuthorizer::new(ActionAuthorizationPolicy::new(
+                policy.maximum_action_risk,
+            ));
+
+            let ranked_values = if ensemble.len() >= 2 {
+                let ranking = rank_model_disagreement_actions(
+                    &descriptor,
+                    authorizer,
+                    &ensemble,
+                    &state,
+                    &candidates,
+                    policy,
+                    utility,
+                )
+                .map_err(|error| HostError::Model(error.to_string()))?;
+                ranking
+                    .ranked_actions
+                    .into_iter()
+                    .map(|item| {
+                        DataValue::object([
+                            ("id".into(), DataValue::Text(item.action.action_id)),
+                            ("args".into(), item.action.arguments),
+                            ("predicted_state".into(), item.predicted_state),
+                            ("utility".into(), DataValue::Number(item.predicted_task_utility)),
+                            ("disagreement".into(), DataValue::Number(item.model_disagreement)),
+                            ("cost".into(), DataValue::Number(item.resource_cost)),
+                            ("risk".into(), DataValue::Text(risk_name(item.risk).into())),
+                            ("score".into(), DataValue::Number(item.score)),
+                        ])
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                rank_single_model(
+                    &descriptor,
+                    authorizer,
+                    &ensemble,
+                    &state,
+                    &candidates,
+                    policy,
+                    &utility,
+                )?
+            };
+
+            let selected = ranked_values.first().cloned();
+            let selected_action = selected.as_ref().map(|value| {
+                DataValue::object([
+                    ("id".into(), value.get("id").cloned().unwrap_or(DataValue::Null)),
+                    ("args".into(), value.get("args").cloned().unwrap_or(DataValue::Null)),
+                ])
+            });
+            Ok(DataValue::object([
+                ("ok".into(), DataValue::Bool(true)),
+                ("op".into(), DataValue::Text("decide".into())),
+                ("status".into(), DataValue::Text(
+                    if selected.is_some() { "ready" } else { "no_eligible_action" }.into()
+                )),
+                ("action".into(), selected_action.unwrap_or(DataValue::Null)),
+                ("selected".into(), selected.unwrap_or(DataValue::Null)),
+                ("ranking".into(), DataValue::Sequence(ranked_values)),
+                ("model_version".into(), DataValue::Integer(manifest.version as i64)),
+                ("active_models".into(), DataValue::Integer(active_count as i64)),
+                ("transitions_seen".into(), DataValue::Integer(samples.len() as i64)),
+                ("execution_owner".into(), DataValue::Text("host_application".into())),
+            ]))
+        }
+
+        fn status(
+            &self,
+            request: &BTreeMap<String, DataValue>,
+        ) -> Result<DataValue, HostError> {
+            let event_count = self.journal.len();
+            let environment = optional_text(request, "environment")?;
+            let environment_version = optional_text(request, "environment_version")?.unwrap_or("1");
+            let (transition_count, model_version, active_models) = match environment {
+                Some(environment) => {
+                    validate_identifier("environment", environment, 80)?;
+                    validate_identifier("environment_version", environment_version, 24)?;
+                    let scope = scope_key(environment, environment_version);
+                    let samples = extract_host_scope_samples(self.journal.records(), &scope);
+                    match self.read_manifest(&scope)? {
+                        Some(manifest) => {
+                            let registry = self
+                                .artifacts
+                                .load_model_registry(&registry_ref(&scope, manifest.version))
+                                .map_err(|error| HostError::Artifact(error.to_string()))?;
+                            let active = registry
+                                .iter()
+                                .filter(|record| record.status == ModelStatus::Active)
+                                .count();
+                            (samples.len(), Some(manifest.version), active)
+                        }
+                        None => (samples.len(), None, 0),
+                    }
+                }
+                None => (0, None, 0),
+            };
+            Ok(DataValue::object([
+                ("ok".into(), DataValue::Bool(true)),
+                ("op".into(), DataValue::Text("status".into())),
+                ("protocol_version".into(), DataValue::Integer(PROTOCOL_VERSION as i64)),
+                ("journal_events".into(), DataValue::Integer(event_count as i64)),
+                ("brain_artifacts".into(), DataValue::Integer(self.artifacts.len() as i64)),
+                ("transitions_seen".into(), DataValue::Integer(transition_count as i64)),
+                ("model_version".into(), model_version.map(|v| DataValue::Integer(v as i64)).unwrap_or(DataValue::Null)),
+                ("active_models".into(), DataValue::Integer(active_models as i64)),
+                ("brain_dir".into(), DataValue::Text(self.config.brain_dir.display().to_string())),
+                ("memory_dir".into(), DataValue::Text(self.config.memory_dir.display().to_string())),
+            ]))
+        }
+
+        fn read_manifest(&self, scope: &str) -> Result<Option<ActiveManifest>, HostError> {
+            // Two alternating slots retain the previous valid pointer while a
+            // newer one is replaced, including on platforms without rename-overwrite.
+            let mut latest: Option<ActiveManifest> = None;
+            for (slot, parity) in [("a", 1_u64), ("b", 0_u64)] {
+                let path = self.config.brain_dir.join(format!("active-{scope}-{slot}.manifest"));
+                let content = match fs::read_to_string(path) {
+                    Ok(content) => content,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(HostError::Io(error)),
+                };
+                if content.len() > 1024 {
+                    return Err(HostError::Artifact("brain manifest is too large".into()));
+                }
+                let mut lines = content.lines();
+                if lines.next() != Some(MANIFEST_MAGIC) {
+                    return Err(HostError::Artifact("unsupported brain manifest".into()));
+                }
+                let version = lines
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| HostError::Artifact("invalid brain manifest version".into()))?;
+                let trained_samples = lines
+                    .next()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .ok_or_else(|| HostError::Artifact("invalid brain training count".into()))?;
+                if lines.next().is_some() || version % 2 != parity {
+                    return Err(HostError::Artifact("brain manifest slot/version mismatch".into()));
+                }
+                let candidate = ActiveManifest { version, trained_samples };
+                if latest.as_ref().map_or(true, |current| candidate.version > current.version) {
+                    latest = Some(candidate);
+                }
+            }
+            Ok(latest)
+        }
+
+        fn write_manifest(
+            &self,
+            scope: &str,
+            manifest: &ActiveManifest,
+        ) -> Result<(), HostError> {
+            let slot = if manifest.version % 2 == 1 { "a" } else { "b" };
+            let destination = self.config.brain_dir.join(format!("active-{scope}-{slot}.manifest"));
+            let suffix = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temporary = self
+                .config
+                .brain_dir
+                .join(format!(".active-{scope}-{slot}-{}-{suffix}.tmp", std::process::id()));
+            let content = format!(
+                "{MANIFEST_MAGIC}\n{}\n{}\n",
+                manifest.version, manifest.trained_samples
+            );
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+
+            // The opposite slot still retains the previous committed pointer.
+            if destination.exists() {
+                if let Err(error) = fs::remove_file(&destination) {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(HostError::Io(error));
+                }
+            }
+            if let Err(error) = fs::rename(&temporary, &destination) {
+                let _ = fs::remove_file(&temporary);
+                return Err(HostError::Io(error));
+            }
+            Ok(())
+        }
+    }
+
+    fn extract_host_scope_samples(
+        records: &[crate::experience::ExperienceRecord],
+        scope: &str,
+    ) -> Vec<TransitionSample> {
+        struct PendingHostTransition {
+            sequence: u64,
+            action_id: String,
+            before: DataValue,
+            completed: bool,
+            observed_after: Option<DataValue>,
+        }
+
+        fn append_completed(
+            pending: PendingHostTransition,
+            output: &mut Vec<(u64, TransitionSample)>,
+        ) {
+            if !pending.completed {
+                return;
+            }
+            if let Some(after) = pending.observed_after {
+                output.push((
+                    pending.sequence,
+                    TransitionSample {
+                        action_id: pending.action_id,
+                        before: pending.before,
+                        after,
+                    },
+                ));
+            }
+        }
+
+        let prefix = format!("host/{scope}/");
+        let mut current_states: BTreeMap<String, DataValue> = BTreeMap::new();
+        let mut pending: BTreeMap<String, PendingHostTransition> = BTreeMap::new();
+        let mut ordered = Vec::new();
+
+        // Replay all episodes in the journal's original global order. Each
+        // episode has an independent state machine; completed samples retain
+        // their proposal sequence so holdout selection is chronological.
+        for record in records.iter().filter(|record| record.episode_id.starts_with(&prefix)) {
+            let episode_id = &record.episode_id;
+            match &record.event {
+                ExperienceEvent::Observation(observation) => {
+                    if observation.payload.validate_finite().is_err() {
+                        current_states.remove(episode_id);
+                        if let Some(active) = pending.get_mut(episode_id) {
+                            active.observed_after = None;
+                        }
+                        continue;
+                    }
+                    if let Some(active) = pending.get_mut(episode_id) {
+                        if active.completed {
+                            active.observed_after = Some(observation.payload.clone());
+                        }
+                    }
+                    current_states.insert(episode_id.clone(), observation.payload.clone());
+                }
+                ExperienceEvent::ActionProposed { action_id, .. } => {
+                    if let Some(previous) = pending.remove(episode_id) {
+                        append_completed(previous, &mut ordered);
+                    }
+                    if let Some(before) = current_states.get(episode_id).cloned() {
+                        pending.insert(
+                            episode_id.clone(),
+                            PendingHostTransition {
+                                sequence: record.sequence,
+                                action_id: action_id.clone(),
+                                before,
+                                completed: false,
+                                observed_after: None,
+                            },
+                        );
+                    }
+                }
+                ExperienceEvent::ActionCompleted(outcome) => {
+                    if let Some(active) = pending.get_mut(episode_id) {
+                        active.completed =
+                            outcome.completed && outcome.action_id == active.action_id;
+                        active.observed_after = None;
+                    }
+                }
+                ExperienceEvent::PredictionEvaluated { .. } => {}
+                ExperienceEvent::EnvironmentResetStarted { .. }
+                | ExperienceEvent::EnvironmentResetCompleted { .. } => {
+                    if let Some(previous) = pending.remove(episode_id) {
+                        append_completed(previous, &mut ordered);
+                    }
+                    current_states.remove(episode_id);
+                }
+            }
+        }
+
+        for (_, transition) in pending {
+            append_completed(transition, &mut ordered);
+        }
+        ordered.sort_by_key(|(sequence, _)| *sequence);
+        ordered.into_iter().map(|(_, sample)| sample).collect()
+    }
+
+    fn evaluate_candidate<M: PredictiveModel + ?Sized>(
+        model: &M,
+        evaluation_dataset_id: &str,
+        validation: &[TransitionSample],
+    ) -> Result<Option<RegistryEvaluation>, HostError> {
+        let metrics = match evaluate_model(model, evaluation_dataset_id, validation) {
+            Ok(metrics) => metrics,
+            Err(_) => return Ok(None),
+        };
+        if metrics.predicted_fields == 0 || metrics.evaluated_transitions < 2 {
+            return Ok(None);
+        }
+        Ok(Some(RegistryEvaluation {
+            evaluation_dataset_id: metrics.evaluation_dataset_id,
+            metric_id: "rmse".into(),
+            direction: ScoreDirection::LowerIsBetter,
+            sample_count: metrics.evaluated_transitions,
+            score: metrics.root_mean_squared_error,
+            resource_cost: 0.0,
+            uncertainty_calibrated: metrics.calibrated_predictions == metrics.predicted_fields,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_and_promote(
+        registry: &mut ModelRegistry,
+        model_id: &str,
+        version: u64,
+        artifact_reference: &str,
+        environment: &str,
+        environment_version: &str,
+        training_dataset_id: &str,
+        evaluation: RegistryEvaluation,
+        policy: ModelPromotionPolicy,
+    ) -> Result<bool, HostError> {
+        registry
+            .register_candidate(ModelCandidateSpec {
+                id: model_id.to_owned(),
+                version,
+                model_artifact_ref: artifact_reference.to_owned(),
+                environment_id: environment.to_owned(),
+                environment_version: environment_version.to_owned(),
+                training_dataset_id: training_dataset_id.to_owned(),
+            })
+            .map_err(|error| HostError::Registry(error.to_string()))?;
+        registry
+            .evaluate_candidate(model_id, version, evaluation, policy)
+            .map_err(|error| HostError::Registry(error.to_string()))?;
+        match registry.promote(model_id, version, policy) {
+            Ok(()) => Ok(true),
+            Err(ModelRegistryError::InsufficientImprovement) => Ok(false),
+            Err(error) => Err(HostError::Registry(error.to_string())),
+        }
+    }
+
+    fn next_available_model_version(
+        registry: &ModelRegistry,
+        artifacts: &ModelArtifactStore,
+        scope: &str,
+        family: &str,
+        model_id: &str,
+    ) -> Result<u64, HostError> {
+        let mut version = next_model_version(registry, model_id)?;
+        while artifacts.get(&model_ref(scope, family, version)).is_some() {
+            version = version
+                .checked_add(1)
+                .ok_or_else(|| HostError::Registry("model version exhausted".into()))?;
+        }
+        Ok(version)
+    }
+
+    fn next_model_version(registry: &ModelRegistry, model_id: &str) -> Result<u64, HostError> {
+        registry
+            .iter()
+            .filter(|record| record.spec.id == model_id)
+            .map(|record| record.spec.version)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| HostError::Registry("model version exhausted".into()))
+    }
+
+    fn rank_single_model<F>(
+        environment: &EnvironmentDescriptor,
+        authorizer: ActionAuthorizer,
+        model: &EnsembleWorldModel,
+        state: &DataValue,
+        candidates: &[ModelExplorationCandidate],
+        policy: ModelExplorationPolicy,
+        utility: &F,
+    ) -> Result<Vec<DataValue>, HostError>
+    where
+        F: Fn(&DataValue) -> f64,
+    {
+        let current = state
+            .as_object()
+            .ok_or_else(|| HostError::InvalidInput("state must be an object".into()))?;
+        let mut ranked = Vec::new();
+        for candidate in candidates {
+            if candidate.resource_cost > policy.maximum_resource_cost
+                || authorizer.authorize(environment, candidate.action.clone()).is_err()
+            {
+                continue;
+            }
+            let prediction = match model.predict(&candidate.action.action_id, state) {
+                Ok(prediction) if !prediction.fields.is_empty() => prediction,
+                Ok(_) => continue,
+                Err(error) => return Err(HostError::Model(error.to_string())),
+            };
+            let mut next_state = current.clone();
+            let mut variance = 0.0;
+            let mut risk = ActionRisk::ReadOnly;
+            if let Some(descriptor) = environment
+                .actions
+                .iter()
+                .find(|item| item.id == candidate.action.action_id)
+            {
+                risk = descriptor.risk;
+            }
+            for (field, estimate) in prediction.fields {
+                next_state.insert(field, DataValue::Number(estimate.mean));
+                let deviation = estimate.total_std_dev();
+                variance += deviation * deviation;
+            }
+            let predicted_state = DataValue::Object(next_state);
+            let task_utility = utility(&predicted_state);
+            let normalized_risk = match risk {
+                ActionRisk::ReadOnly => 0.0,
+                ActionRisk::Reversible => 0.5,
+                ActionRisk::Irreversible => 1.0,
+            };
+            let score = policy.task_utility_weight * task_utility
+                - policy.resource_cost_weight * candidate.resource_cost
+                - policy.risk_weight * normalized_risk;
+            if !score.is_finite() || !variance.is_finite() {
+                return Err(HostError::Model("non-finite action score".into()));
+            }
+            ranked.push((
+                score,
+                DataValue::object([
+                    ("id".into(), DataValue::Text(candidate.action.action_id.clone())),
+                    ("args".into(), candidate.action.arguments.clone()),
+                    ("predicted_state".into(), predicted_state),
+                    ("utility".into(), DataValue::Number(task_utility)),
+                    ("disagreement".into(), DataValue::Null),
+                    ("uncertainty".into(), DataValue::Number(variance.sqrt())),
+                    ("cost".into(), DataValue::Number(candidate.resource_cost)),
+                    ("risk".into(), DataValue::Text(risk_name(risk).into())),
+                    ("score".into(), DataValue::Number(score)),
+                ]),
+            ));
+        }
+        ranked.sort_by(|left, right| right.0.total_cmp(&left.0));
+        Ok(ranked.into_iter().map(|(_, value)| value).collect())
+    }
+
+    fn observation(
+        environment: &str,
+        session: &str,
+        episode: &str,
+        sequence: u64,
+        timestamp: u64,
+        payload: DataValue,
+    ) -> ObservationFrame {
+        ObservationFrame {
+            environment_id: environment.to_owned(),
+            session_id: session.to_owned(),
+            episode_id: episode.to_owned(),
+            sequence,
+            observed_at_millis: timestamp,
+            schema_id: "host-json-state".into(),
+            schema_version: 1,
+            payload,
+        }
+    }
+
+    fn scope_key(environment: &str, version: &str) -> String {
+        format!("{}-{}", hex_encode(environment.as_bytes()), hex_encode(version.as_bytes()))
+    }
+
+    fn model_ref(scope: &str, family: &str, version: u64) -> String {
+        format!("host/{scope}/models/{family}/{version}")
+    }
+
+    fn registry_ref(scope: &str, version: u64) -> String {
+        format!("host/{scope}/registries/{version}")
+    }
+
+    fn stable_hash(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf29ce484222325_u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut output = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            output.push(HEX[(byte >> 4) as usize] as char);
+            output.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        output
+    }
+
+    fn now_millis() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0)
+    }
+
+    fn parse_risk(value: &str) -> Result<ActionRisk, HostError> {
+        match value {
+            "read_only" | "read-only" | "readonly" => Ok(ActionRisk::ReadOnly),
+            "reversible" => Ok(ActionRisk::Reversible),
+            "irreversible" => Ok(ActionRisk::Irreversible),
+            other => Err(HostError::InvalidInput(format!("unknown action risk '{other}'"))),
+        }
+    }
+
+    fn risk_name(value: ActionRisk) -> &'static str {
+        match value {
+            ActionRisk::ReadOnly => "read_only",
+            ActionRisk::Reversible => "reversible",
+            ActionRisk::Irreversible => "irreversible",
+        }
+    }
+
+    fn parse_objective_weights(
+        value: Option<&DataValue>,
+    ) -> Result<BTreeMap<String, f64>, HostError> {
+        let Some(value) = value else {
+            return Ok(BTreeMap::new());
+        };
+        let object = value.as_object().ok_or_else(|| {
+            HostError::InvalidInput("objective must be an object with a weights object".into())
+        })?;
+        let weights = object
+            .get("weights")
+            .and_then(DataValue::as_object)
+            .ok_or_else(|| {
+                HostError::InvalidInput("objective.weights must be an object".into())
+            })?;
+        let mut parsed = BTreeMap::new();
+        for (name, value) in weights {
+            let weight = value.as_f64().ok_or_else(|| {
+                HostError::InvalidInput(format!("objective weight '{name}' must be numeric"))
+            })?;
+            if !weight.is_finite() {
+                return Err(HostError::InvalidInput(format!(
+                    "objective weight '{name}' must be finite"
+                )));
+            }
+            parsed.insert(name.clone(), weight);
+        }
+        Ok(parsed)
+    }
+
+    fn training_status(status: &str, samples: usize, version: Option<u64>) -> DataValue {
+        DataValue::object([
+            ("status".into(), DataValue::Text(status.into())),
+            ("samples".into(), DataValue::Integer(samples as i64)),
+            ("registry_version".into(), version.map(|v| DataValue::Integer(v as i64)).unwrap_or(DataValue::Null)),
+        ])
+    }
+
+    fn warming_up_response(samples: usize) -> DataValue {
+        DataValue::object([
+            ("ok".into(), DataValue::Bool(true)),
+            ("op".into(), DataValue::Text("decide".into())),
+            ("status".into(), DataValue::Text("warming_up".into())),
+            ("action".into(), DataValue::Null),
+            ("selected".into(), DataValue::Null),
+            ("ranking".into(), DataValue::Sequence(Vec::new())),
+            ("transitions_seen".into(), DataValue::Integer(samples as i64)),
+            ("required_transitions".into(), DataValue::Integer((HOLDOUT_TRANSITIONS + 4) as i64)),
+            ("execution_owner".into(), DataValue::Text("host_application".into())),
+        ])
+    }
+
+    fn help_value() -> DataValue {
+        DataValue::object([
+            ("ok".into(), DataValue::Bool(true)),
+            ("protocol_version".into(), DataValue::Integer(PROTOCOL_VERSION as i64)),
+            ("transport".into(), DataValue::Text("JSON Lines over stdin/stdout".into())),
+            ("operations".into(), DataValue::Sequence(vec![
+                DataValue::Text("learn: input.before + input.action + input.after".into()),
+                DataValue::Text("decide: input.state + input.actions + objective.weights".into()),
+                DataValue::Text("status: inspect journal and active models".into()),
+            ])),
+            ("directories".into(), DataValue::object([
+                ("brain".into(), DataValue::Text("Versioned model artifacts, registry snapshots and active manifests".into())),
+                ("memory".into(), DataValue::Text("Append-only checksummed experience journal".into())),
+            ])),
+            ("safety".into(), DataValue::Text("The host application executes actions. Irreversible actions are blocked by default.".into())),
+        ])
+    }
+
+    fn validate_identifier(label: &str, value: &str, maximum: usize) -> Result<(), HostError> {
+        if value.trim().is_empty() || value.len() > maximum || value.chars().any(char::is_control) {
+            return Err(HostError::InvalidInput(format!(
+                "{label} must be non-empty, at most {maximum} bytes, and contain no control characters"
+            )));
+        }
+        Ok(())
+    }
+
+    fn required_value<'a>(
+        object: &'a BTreeMap<String, DataValue>,
+        key: &str,
+    ) -> Result<&'a DataValue, HostError> {
+        object
+            .get(key)
+            .ok_or_else(|| HostError::InvalidInput(format!("missing field '{key}'")))
+    }
+
+    fn required_object<'a>(
+        object: &'a BTreeMap<String, DataValue>,
+        key: &str,
+    ) -> Result<&'a BTreeMap<String, DataValue>, HostError> {
+        required_value(object, key)?
+            .as_object()
+            .ok_or_else(|| HostError::InvalidInput(format!("field '{key}' must be an object")))
+    }
+
+    fn required_text<'a>(
+        object: &'a BTreeMap<String, DataValue>,
+        key: &str,
+    ) -> Result<&'a str, HostError> {
+        match required_value(object, key)? {
+            DataValue::Text(value) if !value.trim().is_empty() => Ok(value),
+            _ => Err(HostError::InvalidInput(format!(
+                "field '{key}' must be a non-empty string"
+            ))),
+        }
+    }
+
+    fn optional_text<'a>(
+        object: &'a BTreeMap<String, DataValue>,
+        key: &str,
+    ) -> Result<Option<&'a str>, HostError> {
+        match object.get(key) {
+            None => Ok(None),
+            Some(DataValue::Text(value)) => Ok(Some(value)),
+            Some(_) => Err(HostError::InvalidInput(format!(
+                "field '{key}' must be a string"
+            ))),
+        }
+    }
+
+    fn optional_bool(
+        object: &BTreeMap<String, DataValue>,
+        key: &str,
+    ) -> Result<Option<bool>, HostError> {
+        match object.get(key) {
+            None => Ok(None),
+            Some(DataValue::Bool(value)) => Ok(Some(*value)),
+            Some(_) => Err(HostError::InvalidInput(format!(
+                "field '{key}' must be a boolean"
+            ))),
+        }
+    }
+
+    fn optional_u64(
+        object: &BTreeMap<String, DataValue>,
+        key: &str,
+    ) -> Result<Option<u64>, HostError> {
+        match object.get(key) {
+            None => Ok(None),
+            Some(DataValue::Integer(value)) if *value >= 0 => Ok(Some(*value as u64)),
+            Some(DataValue::Number(value))
+                if value.is_finite() && *value >= 0.0 && value.fract() == 0.0 =>
+            {
+                Ok(Some(*value as u64))
+            }
+            Some(_) => Err(HostError::InvalidInput(format!(
+                "field '{key}' must be a non-negative integer"
+            ))),
+        }
+    }
+
+    fn optional_number(
+        object: &BTreeMap<String, DataValue>,
+        key: &str,
+    ) -> Result<Option<f64>, HostError> {
+        match object.get(key) {
+            None => Ok(None),
+            Some(value) => value.as_f64().map(Some).ok_or_else(|| {
+                HostError::InvalidInput(format!("field '{key}' must be numeric"))
+            }),
+        }
+    }
+
+    // Dependency-free JSON parser. It rejects duplicate object keys, malformed
+    // surrogate pairs, non-finite numbers, excess nesting, and oversized input.
+    pub fn parse_json(input: &str) -> Result<DataValue, HostError> {
+        if input.len() > MAX_REQUEST_BYTES {
+            return Err(HostError::InvalidInput("JSON request exceeds size limit".into()));
+        }
+        let mut parser = JsonParser {
+            input,
+            index: 0,
+            items: 0,
+        };
+        parser.skip_whitespace();
+        let value = parser.parse_value(0)?;
+        parser.skip_whitespace();
+        if parser.index != input.len() {
+            return Err(parser.error("trailing characters after JSON value"));
+        }
+        value
+            .validate_finite()
+            .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+        Ok(value)
+    }
+
+    pub fn stringify_json(value: &DataValue) -> Result<String, HostError> {
+        value
+            .validate_finite()
+            .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+        let mut output = String::new();
+        write_json(value, &mut output, 0)?;
+        if output.len() > MAX_REQUEST_BYTES {
+            return Err(HostError::InvalidInput("JSON response exceeds size limit".into()));
+        }
+        Ok(output)
+    }
+
+    fn write_json(value: &DataValue, output: &mut String, depth: usize) -> Result<(), HostError> {
+        if depth > JSON_MAX_DEPTH {
+            return Err(HostError::InvalidInput("JSON nesting limit exceeded".into()));
+        }
+        match value {
+            DataValue::Null => output.push_str("null"),
+            DataValue::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
+            DataValue::Integer(value) => output.push_str(&value.to_string()),
+            DataValue::Number(value) => {
+                if !value.is_finite() {
+                    return Err(HostError::InvalidInput("JSON cannot encode non-finite numbers".into()));
+                }
+                let mut number = value.to_string();
+                if !number.contains('.') && !number.contains('e') && !number.contains('E') {
+                    number.push_str(".0");
+                }
+                output.push_str(&number);
+            }
+            DataValue::Text(value) => write_json_string(value, output),
+            DataValue::BlobRef(value) => {
+                output.push_str("{\"$blob_ref\":");
+                write_json_string(value, output);
+                output.push('}');
+            }
+            DataValue::Sequence(values) => {
+                output.push('[');
+                for (index, value) in values.iter().enumerate() {
+                    if index > 0 {
+                        output.push(',');
+                    }
+                    write_json(value, output, depth + 1)?;
+                }
+                output.push(']');
+            }
+            DataValue::Object(values) => {
+                output.push('{');
+                for (index, (key, value)) in values.iter().enumerate() {
+                    if index > 0 {
+                        output.push(',');
+                    }
+                    write_json_string(key, output);
+                    output.push(':');
+                    write_json(value, output, depth + 1)?;
+                }
+                output.push('}');
+            }
+        }
+        Ok(())
+    }
+
+    fn write_json_string(value: &str, output: &mut String) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        output.push('"');
+        for ch in value.chars() {
+            match ch {
+                '"' => output.push_str("\\\""),
+                '\\' => output.push_str("\\\\"),
+                '\u{08}' => output.push_str("\\b"),
+                '\u{0c}' => output.push_str("\\f"),
+                '\n' => output.push_str("\\n"),
+                '\r' => output.push_str("\\r"),
+                '\t' => output.push_str("\\t"),
+                c if c < '\u{20}' => {
+                    let n = c as u32;
+                    output.push_str("\\u00");
+                    output.push(HEX[((n >> 4) & 0xf) as usize] as char);
+                    output.push(HEX[(n & 0xf) as usize] as char);
+                }
+                c => output.push(c),
+            }
+        }
+        output.push('"');
+    }
+
+    struct JsonParser<'a> {
+        input: &'a str,
+        index: usize,
+        items: usize,
+    }
+
+    impl<'a> JsonParser<'a> {
+        fn error(&self, message: &str) -> HostError {
+            HostError::InvalidInput(format!("{message} at byte {}", self.index))
+        }
+
+        fn skip_whitespace(&mut self) {
+            while self.index < self.input.len()
+                && matches!(self.input.as_bytes()[self.index], b' ' | b'\n' | b'\r' | b'\t')
+            {
+                self.index += 1;
+            }
+        }
+
+        fn consume(&mut self, byte: u8) -> bool {
+            if self.input.as_bytes().get(self.index) == Some(&byte) {
+                self.index += 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn parse_value(&mut self, depth: usize) -> Result<DataValue, HostError> {
+            if depth > JSON_MAX_DEPTH {
+                return Err(self.error("JSON nesting limit exceeded"));
+            }
+            self.items += 1;
+            if self.items > JSON_MAX_ITEMS {
+                return Err(self.error("JSON item limit exceeded"));
+            }
+            self.skip_whitespace();
+            match self.input.as_bytes().get(self.index).copied() {
+                Some(b'n') => {
+                    self.expect_keyword("null")?;
+                    Ok(DataValue::Null)
+                }
+                Some(b't') => {
+                    self.expect_keyword("true")?;
+                    Ok(DataValue::Bool(true))
+                }
+                Some(b'f') => {
+                    self.expect_keyword("false")?;
+                    Ok(DataValue::Bool(false))
+                }
+                Some(b'"') => self.parse_string().map(DataValue::Text),
+                Some(b'[') => self.parse_array(depth + 1),
+                Some(b'{') => self.parse_object(depth + 1),
+                Some(b'-' | b'0'..=b'9') => self.parse_number(),
+                _ => Err(self.error("expected JSON value")),
+            }
+        }
+
+        fn expect_keyword(&mut self, keyword: &str) -> Result<(), HostError> {
+            let end = self.index.saturating_add(keyword.len());
+            if self.input.get(self.index..end) == Some(keyword) {
+                self.index = end;
+                Ok(())
+            } else {
+                Err(self.error("invalid JSON keyword"))
+            }
+        }
+
+        fn parse_string(&mut self) -> Result<String, HostError> {
+            if !self.consume(b'"') {
+                return Err(self.error("expected string"));
+            }
+            let mut output = String::new();
+            loop {
+                if self.index >= self.input.len() {
+                    return Err(self.error("unterminated string"));
+                }
+                let ch = self.input[self.index..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| self.error("invalid UTF-8 boundary"))?;
+                self.index += ch.len_utf8();
+                match ch {
+                    '"' => return Ok(output),
+                    '\\' => {
+                        let escaped = *self
+                            .input
+                            .as_bytes()
+                            .get(self.index)
+                            .ok_or_else(|| self.error("incomplete string escape"))?;
+                        self.index += 1;
+                        match escaped {
+                            b'"' => output.push('"'),
+                            b'\\' => output.push('\\'),
+                            b'/' => output.push('/'),
+                            b'b' => output.push('\u{08}'),
+                            b'f' => output.push('\u{0c}'),
+                            b'n' => output.push('\n'),
+                            b'r' => output.push('\r'),
+                            b't' => output.push('\t'),
+                            b'u' => {
+                                let high = self.parse_hex4()?;
+                                let scalar = if (0xd800..=0xdbff).contains(&high) {
+                                    if !self.consume(b'\\') || !self.consume(b'u') {
+                                        return Err(self.error("high surrogate without low surrogate"));
+                                    }
+                                    let low = self.parse_hex4()?;
+                                    if !(0xdc00..=0xdfff).contains(&low) {
+                                        return Err(self.error("invalid low surrogate"));
+                                    }
+                                    0x10000
+                                        + (((u32::from(high) - 0xd800) << 10)
+                                            | (u32::from(low) - 0xdc00))
+                                } else if (0xdc00..=0xdfff).contains(&high) {
+                                    return Err(self.error("unpaired low surrogate"));
+                                } else {
+                                    u32::from(high)
+                                };
+                                output.push(
+                                    char::from_u32(scalar)
+                                        .ok_or_else(|| self.error("invalid Unicode scalar"))?,
+                                );
+                            }
+                            _ => return Err(self.error("invalid string escape")),
+                        }
+                    }
+                    c if c < '\u{20}' => {
+                        return Err(self.error("unescaped control character in string"))
+                    }
+                    c => output.push(c),
+                }
+            }
+        }
+
+        fn parse_hex4(&mut self) -> Result<u16, HostError> {
+            let mut value = 0_u16;
+            for _ in 0..4 {
+                let byte = *self
+                    .input
+                    .as_bytes()
+                    .get(self.index)
+                    .ok_or_else(|| self.error("incomplete Unicode escape"))?;
+                self.index += 1;
+                let digit = match byte {
+                    b'0'..=b'9' => u16::from(byte - b'0'),
+                    b'a'..=b'f' => u16::from(byte - b'a' + 10),
+                    b'A'..=b'F' => u16::from(byte - b'A' + 10),
+                    _ => return Err(self.error("invalid Unicode escape")),
+                };
+                value = (value << 4) | digit;
+            }
+            Ok(value)
+        }
+
+        fn parse_array(&mut self, depth: usize) -> Result<DataValue, HostError> {
+            self.consume(b'[');
+            self.skip_whitespace();
+            let mut values = Vec::new();
+            if self.consume(b']') {
+                return Ok(DataValue::Sequence(values));
+            }
+            loop {
+                values.push(self.parse_value(depth)?);
+                self.skip_whitespace();
+                if self.consume(b']') {
+                    break;
+                }
+                if !self.consume(b',') {
+                    return Err(self.error("expected ',' or ']' in array"));
+                }
+                self.skip_whitespace();
+            }
+            Ok(DataValue::Sequence(values))
+        }
+
+        fn parse_object(&mut self, depth: usize) -> Result<DataValue, HostError> {
+            self.consume(b'{');
+            self.skip_whitespace();
+            let mut values = BTreeMap::new();
+            if self.consume(b'}') {
+                return Ok(DataValue::Object(values));
+            }
+            loop {
+                self.skip_whitespace();
+                if self.input.as_bytes().get(self.index) != Some(&b'"') {
+                    return Err(self.error("expected object key"));
+                }
+                let key = self.parse_string()?;
+                self.skip_whitespace();
+                if !self.consume(b':') {
+                    return Err(self.error("expected ':' after object key"));
+                }
+                let value = self.parse_value(depth)?;
+                if values.insert(key.clone(), value).is_some() {
+                    return Err(self.error(&format!("duplicate object key '{key}'")));
+                }
+                self.skip_whitespace();
+                if self.consume(b'}') {
+                    break;
+                }
+                if !self.consume(b',') {
+                    return Err(self.error("expected ',' or '}' in object"));
+                }
+            }
+            if values.len() == 1 {
+                if let Some(DataValue::Text(reference)) = values.get("$blob_ref") {
+                    return Ok(DataValue::BlobRef(reference.clone()));
+                }
+            }
+            Ok(DataValue::Object(values))
+        }
+
+        fn parse_number(&mut self) -> Result<DataValue, HostError> {
+            let start = self.index;
+            self.consume(b'-');
+            match self.input.as_bytes().get(self.index).copied() {
+                Some(b'0') => {
+                    self.index += 1;
+                    if matches!(self.input.as_bytes().get(self.index), Some(b'0'..=b'9')) {
+                        return Err(self.error("leading zero in number"));
+                    }
+                }
+                Some(b'1'..=b'9') => {
+                    self.index += 1;
+                    while matches!(self.input.as_bytes().get(self.index), Some(b'0'..=b'9')) {
+                        self.index += 1;
+                    }
+                }
+                _ => return Err(self.error("invalid number")),
+            }
+            let mut floating = false;
+            if self.consume(b'.') {
+                floating = true;
+                let digits = self.index;
+                while matches!(self.input.as_bytes().get(self.index), Some(b'0'..=b'9')) {
+                    self.index += 1;
+                }
+                if self.index == digits {
+                    return Err(self.error("fraction requires digits"));
+                }
+            }
+            if matches!(self.input.as_bytes().get(self.index), Some(b'e' | b'E')) {
+                floating = true;
+                self.index += 1;
+                if matches!(self.input.as_bytes().get(self.index), Some(b'+' | b'-')) {
+                    self.index += 1;
+                }
+                let digits = self.index;
+                while matches!(self.input.as_bytes().get(self.index), Some(b'0'..=b'9')) {
+                    self.index += 1;
+                }
+                if self.index == digits {
+                    return Err(self.error("exponent requires digits"));
+                }
+            }
+            let token = &self.input[start..self.index];
+            if floating {
+                let value = token
+                    .parse::<f64>()
+                    .map_err(|_| self.error("invalid floating-point number"))?;
+                if !value.is_finite() {
+                    return Err(self.error("non-finite number is not valid JSON"));
+                }
+                Ok(DataValue::Number(value))
+            } else {
+                let value = token
+                    .parse::<i64>()
+                    .map_err(|_| self.error("integer is outside the supported i64 range"))?;
+                Ok(DataValue::Integer(value))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn test_root(label: &str) -> PathBuf {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            std::env::temp_dir().join(format!("5413-host-{label}-{}-{stamp}", std::process::id()))
+        }
+
+        #[test]
+        fn json_round_trip_preserves_nested_values_and_float_kind() {
+            let input = r#"{"text":"line\n\uD83D\uDE80","n":1.0,"i":1,"a":[true,null,{"k":"v"}]}"#;
+            let parsed = parse_json(input).unwrap();
+            let encoded = stringify_json(&parsed).unwrap();
+            let reparsed = parse_json(&encoded).unwrap();
+            assert_eq!(parsed, reparsed);
+        }
+
+        #[test]
+        fn parser_rejects_duplicates_bad_surrogates_and_non_finite_numbers() {
+            assert!(parse_json(r#"{"x":1,"x":2}"#).is_err());
+            assert!(parse_json(r#""\uD800x""#).is_err());
+            assert!(parse_json("1e9999").is_err());
+            assert!(parse_json("[1,]").is_err());
+        }
+
+        #[test]
+        fn learn_is_idempotent_and_survives_reopen() {
+            let root = test_root("idempotent");
+            let brain = root.join("brain");
+            let memory = root.join("memory");
+            let config = HostConfig::new(&brain, &memory);
+            let mut host = Host::open(config.clone()).unwrap();
+            let request = r#"{
+                "op":"learn",
+                "environment":"unit-test",
+                "environment_version":"1",
+                "session":"test",
+                "episode":"episode-1",
+                "request_id":"transition-1",
+                "timestamp_ms":100,
+                "input":{
+                    "before":{"x":0.0,"health":10.0},
+                    "action":{"id":"move","args":{"distance":1}},
+                    "after":{"x":1.0,"health":10.0},
+                    "completed":true
+                }
+            }"#;
+            let first = host.handle_json(request).unwrap();
+            let second = host.handle_json(request).unwrap();
+            assert_eq!(first, second);
+            assert_eq!(host.journal.len(), 4);
+            drop(host);
+
+            let mut reopened = Host::open(config).unwrap();
+            let status = reopened.handle_json(
+                r#"{"op":"status","environment":"unit-test","environment_version":"1"}"#,
+            ).unwrap();
+            assert!(status.contains("\"transitions_seen\":1"));
+            drop(reopened);
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn repeated_transitions_train_brain_and_produce_action_proposals() {
+            let root = test_root("train-and-decide");
+            let config = HostConfig::new(root.join("brain"), root.join("memory"));
+            let mut host = Host::open(config.clone()).unwrap();
+
+            for step in 0..8 {
+                let request = format!(
+                    r#"{{"op":"learn","environment":"train-test","session":"session-a","episode":"episode-a","request_id":"step-{step}","timestamp_ms":{timestamp},"input":{{"before":{{"x":{before}.0,"health":10.0}},"action":{{"id":"move","args":{{"dx":1.0}}}},"after":{{"x":{after}.0,"health":10.0}}}}}}"#,
+                    timestamp = 100 + step,
+                    before = step,
+                    after = step + 1
+                );
+                let response = host.handle_json(&request).unwrap();
+                assert!(response.contains("\"ok\":true"));
+            }
+            let status = host.handle_json(
+                r#"{"op":"status","environment":"train-test"}"#,
+            ).unwrap();
+            assert!(status.contains("\"transitions_seen\":8"));
+            let decision = host.handle_json(
+                r#"{"op":"decide","environment":"train-test","input":{"state":{"x":8.0,"health":10.0},"actions":[{"id":"move","args":{"dx":1.0},"risk":"reversible","cost":1.0},{"id":"wait","risk":"read_only","cost":0.0}]},"objective":{"weights":{"x":1.0}}}"#,
+            ).unwrap();
+            assert!(decision.contains("\"status\":\"ready\""), "{decision}");
+            assert!(decision.contains("\"id\":\"move\""), "{decision}");
+            drop(host);
+
+            let mut reopened = Host::open(config).unwrap();
+            let decision_after_reopen = reopened.handle_json(
+                r#"{"op":"decide","environment":"train-test","input":{"state":{"x":8.0,"health":10.0},"actions":[{"id":"move","risk":"reversible"}]},"objective":{"weights":{"x":1.0}}}"#,
+            ).unwrap();
+            assert!(decision_after_reopen.contains("\"status\":\"ready\""));
+            drop(reopened);
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn distinct_episodes_do_not_join_unrelated_states() {
+            let root = test_root("episodes");
+            let config = HostConfig::new(root.join("brain"), root.join("memory"));
+            let mut host = Host::open(config).unwrap();
+            for (episode, start, end) in [("first", 0, 1), ("second", 100, 101)] {
+                let request = format!(
+                    r#"{{"op":"learn","environment":"episode-test","session":"s","episode":"{episode}","request_id":"{episode}-1","input":{{"before":{{"x":{start}}},"action":{{"id":"step"}},"after":{{"x":{end}}}}}}}}"#
+                );
+                host.handle_json(&request).unwrap();
+            }
+            let scope = scope_key("episode-test", "1");
+            let samples = extract_host_scope_samples(host.journal.records(), &scope);
+            assert_eq!(samples.len(), 2);
+            assert_eq!(samples[0].before.get("x").and_then(DataValue::as_f64), Some(0.0));
+            assert_eq!(samples[0].after.get("x").and_then(DataValue::as_f64), Some(1.0));
+            assert_eq!(samples[1].before.get("x").and_then(DataValue::as_f64), Some(100.0));
+            assert_eq!(samples[1].after.get("x").and_then(DataValue::as_f64), Some(101.0));
+            drop(host);
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn conflicting_request_id_is_rejected_without_extra_events() {
+            let root = test_root("conflict");
+            let config = HostConfig::new(root.join("brain"), root.join("memory"));
+            let mut host = Host::open(config).unwrap();
+            let first = r#"{"op":"learn","environment":"x","request_id":"same","timestamp_ms":1,"input":{"before":{"x":0},"action":{"id":"go"},"after":{"x":1}}}"#;
+            let second = r#"{"op":"learn","environment":"x","request_id":"same","timestamp_ms":1,"input":{"before":{"x":0},"action":{"id":"go"},"after":{"x":2}}}"#;
+            assert!(host.handle_json(first).is_ok());
+            assert!(host.handle_json(second).is_err());
+            assert_eq!(host.journal.len(), 4);
+            drop(host);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+// ---- host process and command-line interface ----
+
+enum CliMode {
+    Serve,
+    Process(String),
+    Demo(String),
+    Help,
+}
+
+#[derive(Debug)]
+struct CliError(String);
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+fn parse_cli(args: &[String]) -> Result<(CliMode, host::HostConfig), String> {
+    let mut config = host::HostConfig::default();
+    let mut mode: Option<CliMode> = None;
+    let mut index = 0usize;
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "--brain" | "-b" => {
+                index += 1;
+                let path = args.get(index).ok_or("--brain requires a directory")?;
+                config.brain_dir = std::path::PathBuf::from(path);
+            }
+            "--memory" | "-m" => {
+                index += 1;
+                let path = args.get(index).ok_or("--memory requires a directory")?;
+                config.memory_dir = std::path::PathBuf::from(path);
+            }
+            "--help" | "-h" | "help" => {
+                if mode.is_some() {
+                    return Err("choose one command".into());
+                }
+                mode = Some(CliMode::Help);
+            }
+            "serve" => {
+                if mode.replace(CliMode::Serve).is_some() {
+                    return Err("choose one command".into());
+                }
+            }
+            "process" => {
+                if mode.is_some() {
+                    return Err("choose one command".into());
+                }
+                let path = match args.get(index + 1) {
+                    Some(value) if !value.starts_with("--") => {
+                        index += 1;
+                        value.clone()
+                    }
+                    _ => "-".to_owned(),
+                };
+                mode = Some(CliMode::Process(path));
+            }
+            "demo" => {
+                if mode.is_some() {
+                    return Err("choose one command".into());
+                }
+                index += 1;
+                let name = args.get(index).ok_or("demo requires a demo name")?;
+                mode = Some(CliMode::Demo(name.clone()));
+            }
+            name if is_legacy_demo(name) => {
+                if mode.is_some() {
+                    return Err("choose one command".into());
+                }
+                mode = Some(CliMode::Demo(name.to_owned()));
+            }
+            value if !value.starts_with('-') && mode.is_none()
+                && std::path::Path::new(value).is_file() =>
+            {
+                mode = Some(CliMode::Process(value.to_owned()));
+            }
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+        index += 1;
+    }
+
+    Ok((mode.unwrap_or(CliMode::Serve), config))
+}
+
+fn is_legacy_demo(name: &str) -> bool {
+    matches!(
+        name,
+        "autonomous-research"
+            | "research"
+            | "active-exploration"
+            | "experience-journal"
+            | "finite-state"
+            | "representation-discovery"
+            | "simulator"
+            | "world-model"
+    )
+}
+
+fn run_legacy_demo(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    match name {
         "autonomous-research" | "research" => run_autonomous_research_demo(),
         "active-exploration" => demos::active_exploration_demo::run(),
         "experience-journal" => demos::experience_journal_demo::run(),
@@ -25292,14 +27370,235 @@ fn main() {
         "representation-discovery" => demos::representation_discovery_demo::run(),
         "simulator" => demos::simulator_demo::run(),
         "world-model" => demos::world_model_demo::run(),
-        other => {
-            eprintln!("Unknown demo: {other}. Run ./5413 --help for available demos.");
-            std::process::exit(2);
+        other => Err(CliError(format!("unknown demo '{other}'")).into()),
+    }
+}
+
+fn json_error_response(message: &str) -> String {
+    host::stringify_json(&DataValue::object([
+        ("ok".to_owned(), DataValue::Bool(false)),
+        ("error".to_owned(), DataValue::Text(message.to_owned())),
+    ]))
+    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"request failed\"}".to_owned())
+}
+
+fn emit_host_line<W: std::io::Write>(
+    runtime: &mut host::Host,
+    bytes: &[u8],
+    oversized: bool,
+    output: &mut W,
+) -> std::io::Result<()> {
+    if !oversized
+        && bytes
+            .iter()
+            .all(|byte| matches!(*byte, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return Ok(());
+    }
+
+    let response = if oversized {
+        json_error_response("request exceeds the 16 MiB line limit")
+    } else {
+        match std::str::from_utf8(bytes) {
+            Ok(line) => match runtime.handle_json(line) {
+                Ok(response) => response,
+                Err(error) => json_error_response(&error.to_string()),
+            },
+            Err(error) => json_error_response(&format!("request is not valid UTF-8: {error}")),
         }
     };
 
-    if let Err(error) = result {
-        eprintln!("5413 failed: {error}");
+    output.write_all(response.as_bytes())?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
+
+fn run_json_lines<R, W>(
+    mut input: R,
+    mut output: W,
+    runtime: &mut host::Host,
+) -> std::io::Result<()>
+where
+    R: std::io::BufRead,
+    W: std::io::Write,
+{
+    let mut line = Vec::new();
+    let mut oversized = false;
+
+    loop {
+        let next = {
+            let available = input.fill_buf()?;
+            if available.is_empty() {
+                None
+            } else {
+                let newline = available.iter().position(|byte| *byte == b'\n');
+                let consumed = newline.map_or(available.len(), |position| position + 1);
+                let payload_length = newline.unwrap_or(consumed);
+
+                if !oversized {
+                    if line.len().saturating_add(payload_length) > host::MAX_REQUEST_BYTES {
+                        oversized = true;
+                        line.clear();
+                    } else {
+                        line.extend_from_slice(&available[..payload_length]);
+                    }
+                }
+                Some((consumed, newline.is_some()))
+            }
+        };
+
+        match next {
+            None => {
+                if oversized || !line.is_empty() {
+                    emit_host_line(runtime, &line, oversized, &mut output)?;
+                }
+                break;
+            }
+            Some((consumed, has_newline)) => {
+                input.consume(consumed);
+                if has_newline {
+                    emit_host_line(runtime, &line, oversized, &mut output)?;
+                    line.clear();
+                    oversized = false;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_host_serve(config: host::HostConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let mut runtime = host::Host::open(config)?;
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    run_json_lines(stdin.lock(), stdout.lock(), &mut runtime)?;
+    Ok(())
+}
+
+fn run_host_process(
+    input_path: &str,
+    config: host::HostConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    let limit = host::MAX_REQUEST_BYTES as u64 + 1;
+    if input_path == "-" {
+        let stdin = std::io::stdin();
+        stdin.lock().take(limit).read_to_end(&mut bytes)?;
+    } else {
+        std::fs::File::open(input_path)?
+            .take(limit)
+            .read_to_end(&mut bytes)?;
+    }
+
+    let response = if bytes.len() > host::MAX_REQUEST_BYTES {
+        json_error_response("request exceeds the 16 MiB input limit")
+    } else {
+        match std::str::from_utf8(&bytes) {
+            Ok(request) => {
+                let mut runtime = host::Host::open(config)?;
+                match runtime.handle_json(request) {
+                    Ok(response) => response,
+                    Err(error) => json_error_response(&error.to_string()),
+                }
+            }
+            Err(error) => json_error_response(&format!("request is not valid UTF-8: {error}")),
+        }
+    };
+    println!("{response}");
+    Ok(())
+}
+
+fn print_usage() {
+    println!(
+        "5413 — universal adaptive runtime\n\n\
+         Usage:\n  ./5413 [serve] [--brain DIR] [--memory DIR]\n\
+         \n  ./5413 process [REQUEST.json|-] [--brain DIR] [--memory DIR]\n\
+         \n  ./5413 demo NAME\n\
+         \nWith no command, runs a persistent JSON Lines host process.\n\
+         Each input line is one JSON request; each output line is one JSON response.\n\
+         Default storage directories are ./brain and ./memory.\n\
+         \nProtocol operations:\n\
+           help     Show the JSON protocol description\n\
+           status   Inspect storage and model readiness\n\
+           learn    Record one completed before/action/after transition\n\
+           decide   Rank candidate actions for the supplied current state\n\
+         \nOriginal demos:\n\
+           autonomous-research, active-exploration, experience-journal,\n\
+           finite-state, representation-discovery, simulator, world-model\n\
+         \nBuild:\n  rustc --edition=2021 -O 5413.rs -o 5413\n\
+         Tests:\n  rustc --edition=2021 --test 5413.rs -o 5413-tests && ./5413-tests"
+    );
+}
+
+fn run_main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (mode, config) = parse_cli(&args).map_err(CliError)?;
+
+    match mode {
+        CliMode::Serve => run_host_serve(config),
+        CliMode::Process(path) => run_host_process(&path, config),
+        CliMode::Demo(name) => run_legacy_demo(&name),
+        CliMode::Help => {
+            print_usage();
+            Ok(())
+        }
+    }
+}
+
+fn main() {
+    if let Err(error) = run_main() {
+        eprintln!("5413: {error}");
+        eprintln!("Run './5413 --help' for usage.");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod host_cli_tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temporary_root() -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "5413-cli-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn no_arguments_default_to_shell_server() {
+        let args = Vec::<String>::new();
+        let (mode, config) = parse_cli(&args).unwrap();
+        assert!(matches!(mode, CliMode::Serve));
+        assert_eq!(config.brain_dir, std::path::PathBuf::from("brain"));
+        assert_eq!(config.memory_dir, std::path::PathBuf::from("memory"));
+    }
+
+    #[test]
+    fn json_lines_shell_accepts_multiple_requests_and_returns_json_lines() {
+        let root = temporary_root();
+        let config = host::HostConfig::new(root.join("brain"), root.join("memory"));
+        let mut runtime = host::Host::open(config).unwrap();
+        let input = Cursor::new(
+            b"{\"op\":\"help\"}\n{\"op\":\"status\"}\n{\"op\":\"invalid\"}\n".to_vec()
+        );
+        let mut output = Vec::new();
+        run_json_lines(input, &mut output, &mut runtime).unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("\"protocol_version\":1"));
+        assert!(lines[1].contains("\"op\":\"status\""));
+        assert!(lines[2].contains("\"ok\":false"));
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
