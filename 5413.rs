@@ -1,13 +1,15 @@
 // 5413 — standalone, single-file Rust build
 //
-// Embeds every engine-core module and the crate's complete public re-export API.
-// Runs the original autonomous research-cycle demonstration by default.
+// Embeds every engine-core module, the complete public crate API, and all
+// seven original demos. The autonomous research cycle runs by default.
 //
 // Build: rustc --edition=2021 -O 5413.rs -o 5413
-// Run:   ./5413
+// Run:   ./5413 [demo]
 // Help:  ./5413 --help
 // Tests: rustc --edition=2021 --test 5413.rs -o 5413-tests && ./5413-tests
 //
+// Demos: autonomous-research, active-exploration, experience-journal,
+//        finite-state, representation-discovery, simulator, world-model
 // No third-party crates are required. Rust 1.74+ is the project baseline.
 
 #![forbid(unsafe_code)]
@@ -24209,15 +24211,1094 @@ fn run_autonomous_research_demo() -> Result<(), Box<dyn Error>> {
 }
 
 
-// ---- executable entry point ----
+// ---- selectable demos ----
+pub mod demos {
+    // ---- demo: active_exploration_demo ----
+    pub mod active_exploration_demo {
+    //! Runs bounded active exploration using ensemble disagreement on every fresh observation.
+    
+    use crate::action::{
+        ActionAuthorizationPolicy, ActionAuthorizer, ActionDescriptor, ActionProposal, ActionRisk,
+        AuthorizedAction,
+    };
+    use crate::active_exploration::{
+        run_model_disagreement_exploration, ActiveExplorationRequest,
+    };
+    use crate::environment::{
+        ActionOutcome, EnvironmentAdapter, EnvironmentDescriptor, EnvironmentError, ObservationFrame,
+    };
+    use crate::experience_journal::ExperienceJournal;
+    use crate::experiment_selection::{ModelExplorationCandidate, ModelExplorationPolicy};
+    use crate::learning::TransitionSample;
+    use crate::planning::PlanningConfig;
+    use crate::schema::{FieldSpec, SchemaDefinition, ValueKind};
+    use crate::world_model::{ActionDeltaModel, EnsembleWorldModel, PredictiveModel};
+    use crate::{DataValue, RuntimeConfig};
+    use std::error::Error;
+    use std::path::PathBuf;
+    
+    struct CounterEnvironment {
+        descriptor: EnvironmentDescriptor,
+        position: f64,
+        sequence: u64,
+    }
+    
+    impl CounterEnvironment {
+        fn new() -> Self {
+            Self {
+                descriptor: EnvironmentDescriptor {
+                    id: "active-counter".to_owned(),
+                    version: "v1".to_owned(),
+                    observation_schemas: vec![SchemaDefinition {
+                        id: "counter-state".to_owned(),
+                        version: 1,
+                        fields: vec![FieldSpec {
+                            name: "position".to_owned(),
+                            kind: ValueKind::Number,
+                            required: true,
+                        }],
+                        allow_additional_fields: false,
+                    }],
+                    actions: vec![
+                        ActionDescriptor {
+                            id: "advance".to_owned(),
+                            arguments: empty_arguments("advance-args"),
+                            risk: ActionRisk::Reversible,
+                        },
+                        ActionDescriptor {
+                            id: "wait".to_owned(),
+                            arguments: empty_arguments("wait-args"),
+                            risk: ActionRisk::ReadOnly,
+                        },
+                    ],
+                    supports_reset: false,
+                },
+                position: 0.0,
+                sequence: 0,
+            }
+        }
+    
+        fn frame(&mut self) -> ObservationFrame {
+            let frame = ObservationFrame {
+                environment_id: "active-counter".to_owned(),
+                session_id: "active-session".to_owned(),
+                episode_id: "active-exploration-episode".to_owned(),
+                sequence: self.sequence,
+                observed_at_millis: self.sequence,
+                schema_id: "counter-state".to_owned(),
+                schema_version: 1,
+                payload: DataValue::object([("position".to_owned(), DataValue::Number(self.position))]),
+            };
+            self.sequence += 1;
+            frame
+        }
+    }
+    
+    impl EnvironmentAdapter for CounterEnvironment {
+        fn descriptor(&self) -> &EnvironmentDescriptor {
+            &self.descriptor
+        }
+    
+        fn observe(&mut self) -> Result<ObservationFrame, EnvironmentError> {
+            Ok(self.frame())
+        }
+    
+        fn execute(&mut self, action: AuthorizedAction) -> Result<ActionOutcome, EnvironmentError> {
+            match action.action_id() {
+                "advance" => self.position += 1.0,
+                "wait" => {}
+                action_id => {
+                    return Err(EnvironmentError::InvalidAction(format!(
+                        "unsupported action {action_id}"
+                    )))
+                }
+            }
+            Ok(ActionOutcome {
+                action_id: action.action_id().to_owned(),
+                completed: true,
+                observations: Vec::new(),
+                feedback: DataValue::Null,
+            })
+        }
+    }
+    
+    fn empty_arguments(id: &str) -> SchemaDefinition {
+        SchemaDefinition {
+            id: id.to_owned(),
+            version: 1,
+            fields: Vec::new(),
+            allow_additional_fields: false,
+        }
+    }
+    
+    fn sample(action_id: &str, before: f64, after: f64) -> TransitionSample {
+        TransitionSample {
+            action_id: action_id.to_owned(),
+            before: DataValue::object([("position".to_owned(), DataValue::Number(before))]),
+            after: DataValue::object([("position".to_owned(), DataValue::Number(after))]),
+        }
+    }
+    
+    fn trained_ensemble() -> Result<EnsembleWorldModel, Box<dyn Error>> {
+        let mut first = ActionDeltaModel::new("counter-model-a", 1)?;
+        first.fit(
+            "counter-training-a",
+            &[
+                sample("advance", 0.0, 1.0),
+                sample("advance", 10.0, 11.0),
+                sample("wait", 0.0, 0.0),
+                sample("wait", 10.0, 10.0),
+            ],
+        )?;
+    
+        let mut second = ActionDeltaModel::new("counter-model-b", 1)?;
+        second.fit(
+            "counter-training-b",
+            &[
+                sample("advance", 0.0, 3.0),
+                sample("advance", 10.0, 13.0),
+                sample("wait", 0.0, 0.0),
+                sample("wait", 10.0, 10.0),
+            ],
+        )?;
+    
+        Ok(EnsembleWorldModel::new(vec![
+            Box::new(first) as Box<dyn PredictiveModel>,
+            Box::new(second) as Box<dyn PredictiveModel>,
+        ])?)
+    }
+    
+    fn journal_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "5413-active-exploration-{}.bin",
+            std::process::id()
+        ))
+    }
+    
+    pub fn run() -> Result<(), Box<dyn Error>> {
+        let path = journal_path();
+        let mut journal = ExperienceJournal::open(&path)?;
+        let mut environment = CounterEnvironment::new();
+        let candidates = vec![
+            ModelExplorationCandidate {
+                id: "advance".to_owned(),
+                action: ActionProposal {
+                    action_id: "advance".to_owned(),
+                    arguments: DataValue::object(std::iter::empty()),
+                },
+                resource_cost: 1.0,
+            },
+            ModelExplorationCandidate {
+                id: "wait".to_owned(),
+                action: ActionProposal {
+                    action_id: "wait".to_owned(),
+                    arguments: DataValue::object(std::iter::empty()),
+                },
+                resource_cost: 0.25,
+            },
+        ];
+    
+        let report = run_model_disagreement_exploration(
+            &mut environment,
+            &trained_ensemble()?,
+            ActiveExplorationRequest {
+                candidate_actions: candidates,
+                maximum_actions_per_plan: 2,
+                selection_policy: ModelExplorationPolicy {
+                    maximum_resource_cost: 5.0,
+                    maximum_action_risk: ActionRisk::Reversible,
+                    task_utility_weight: 0.1,
+                    disagreement_weight: 1.0,
+                    resource_cost_weight: 0.01,
+                    risk_weight: 0.1,
+                },
+                runtime: RuntimeConfig {
+                    execution_id: "active-exploration-demo-1".to_owned(),
+                    episode_id: "active-exploration-episode".to_owned(),
+                    maximum_steps: 3,
+                    authorizer: ActionAuthorizer::new(ActionAuthorizationPolicy::new(
+                        ActionRisk::Reversible,
+                    )),
+                    planning: PlanningConfig {
+                        horizon: 2,
+                        beam_width: 4,
+                        uncertainty_penalty: 0.1,
+                        uncalibrated_prediction_penalty: 0.0,
+                    },
+                },
+            },
+            &mut journal,
+            |state| {
+                state
+                    .get("position")
+                    .and_then(DataValue::as_f64)
+                    .unwrap_or(0.0)
+            },
+        )?;
+    
+        for (step, ranking) in report.rankings.iter().enumerate() {
+            let selected = ranking
+                .ranked_actions
+                .first()
+                .ok_or("active exploration returned an empty ranking")?;
+            println!(
+                "step {}: selected {} (disagreement {:.3}, score {:.3})",
+                step + 1,
+                selected.candidate_id,
+                selected.model_disagreement,
+                selected.score
+            );
+        }
+        let final_position = report
+            .runtime
+            .final_observation
+            .payload
+            .get("position")
+            .and_then(DataValue::as_f64)
+            .unwrap_or(0.0);
+        println!(
+            "executed {} bounded step(s); final position {:.1}; journal records {}",
+            report.runtime.steps.len(),
+            final_position,
+            journal.len()
+        );
+    
+        drop(journal);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+    }
 
+    // ---- demo: experience_journal_demo ----
+    pub mod experience_journal_demo {
+    use crate::{
+        DataValue, ExperienceEvent, ExperienceJournal, IdempotentAppendOutcome, ObservationFrame,
+    };
+    use std::error::Error;
+    use std::fs;
+    use std::path::PathBuf;
+    
+    pub fn run() -> Result<(), Box<dyn Error>> {
+        let path: PathBuf = std::env::temp_dir().join(format!(
+            "5413-experience-journal-demo-{}.bin",
+            std::process::id()
+        ));
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+    
+        let action_event = ExperienceEvent::ActionProposed {
+            action_id: "inspect".to_owned(),
+            arguments: DataValue::object([(
+                "target".to_owned(),
+                DataValue::Text("environment-state".to_owned()),
+            )]),
+        };
+        let observation_event = ExperienceEvent::Observation(ObservationFrame {
+            environment_id: "example-world".to_owned(),
+            session_id: "session-001".to_owned(),
+            episode_id: "episode-001".to_owned(),
+            sequence: 0,
+            observed_at_millis: 1_000,
+            schema_id: "world-state".to_owned(),
+            schema_version: 1,
+            payload: DataValue::object([("status".to_owned(), DataValue::Text("ready".to_owned()))]),
+        });
+    
+        {
+            let mut journal = ExperienceJournal::open(&path)?;
+            let first = journal.append_idempotent(
+                "episode-001/action/inspect",
+                "episode-001",
+                action_event.clone(),
+            )?;
+            let retry =
+                journal.append_idempotent("episode-001/action/inspect", "episode-001", action_event)?;
+            journal.append_idempotent(
+                "episode-001/observation/0",
+                "episode-001",
+                observation_event,
+            )?;
+    
+            assert_eq!(first, IdempotentAppendOutcome::Appended { sequence: 0 });
+            assert_eq!(
+                retry,
+                IdempotentAppendOutcome::AlreadyPresent { sequence: 0 }
+            );
+            println!("synchronized {} unique events", journal.len());
+        }
+    
+        {
+            let mut journal = ExperienceJournal::open(&path)?;
+            let replayed_action = journal.append_idempotent(
+                "episode-001/action/inspect",
+                "episode-001",
+                ExperienceEvent::ActionProposed {
+                    action_id: "inspect".to_owned(),
+                    arguments: DataValue::object([(
+                        "target".to_owned(),
+                        DataValue::Text("environment-state".to_owned()),
+                    )]),
+                },
+            )?;
+            let episode_events = journal.replay_episode("episode-001").count();
+            println!(
+                "reopened with {} events; episode replay returned {}; retry result: {:?}",
+                journal.len(),
+                episode_events,
+                replayed_action
+            );
+        }
+    
+        fs::remove_file(path)?;
+        Ok(())
+    }
+    }
+
+    // ---- demo: finite_state_demo ----
+    pub mod finite_state_demo {
+    use crate::{
+        ActionAuthorizationPolicy, ActionAuthorizer, ActionDescriptor, ActionOutcome, ActionProposal,
+        ActionRisk, DataValue, EnvironmentAdapter, EnvironmentDescriptor, EnvironmentError,
+        ExperienceEvent, ExperienceLedger, FieldSpec, ObservationFrame, SchemaDefinition, ValueKind,
+    };
+    use std::collections::BTreeMap;
+    use std::error::Error;
+    
+    struct WorkflowSimulator {
+        descriptor: EnvironmentDescriptor,
+        phase: String,
+        episode_id: String,
+        sequence: u64,
+    }
+    
+    impl WorkflowSimulator {
+        fn new() -> Self {
+            let observation_schema = SchemaDefinition {
+                id: "workflow-state".to_owned(),
+                version: 1,
+                fields: vec![
+                    FieldSpec {
+                        name: "phase".to_owned(),
+                        kind: ValueKind::Text,
+                        required: true,
+                    },
+                    FieldSpec {
+                        name: "terminal".to_owned(),
+                        kind: ValueKind::Boolean,
+                        required: true,
+                    },
+                ],
+                allow_additional_fields: false,
+            };
+            let action_arguments = SchemaDefinition {
+                id: "workflow-action-arguments".to_owned(),
+                version: 1,
+                fields: Vec::new(),
+                allow_additional_fields: false,
+            };
+    
+            Self {
+                descriptor: EnvironmentDescriptor {
+                    id: "finite-state-workflow".to_owned(),
+                    version: "1".to_owned(),
+                    observation_schemas: vec![observation_schema],
+                    actions: vec![
+                        ActionDescriptor {
+                            id: "begin".to_owned(),
+                            arguments: action_arguments.clone(),
+                            risk: ActionRisk::Reversible,
+                        },
+                        ActionDescriptor {
+                            id: "finish".to_owned(),
+                            arguments: action_arguments,
+                            risk: ActionRisk::Reversible,
+                        },
+                    ],
+                    supports_reset: true,
+                },
+                phase: "idle".to_owned(),
+                episode_id: "workflow-episode-0".to_owned(),
+                sequence: 0,
+            }
+        }
+    
+        fn frame(&mut self) -> Result<ObservationFrame, EnvironmentError> {
+            let sequence = self.sequence;
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| EnvironmentError::Internal("sequence exhausted".to_owned()))?;
+    
+            Ok(ObservationFrame {
+                environment_id: self.descriptor.id.clone(),
+                session_id: "workflow-demo-session".to_owned(),
+                episode_id: self.episode_id.clone(),
+                sequence,
+                observed_at_millis: sequence.saturating_mul(500),
+                schema_id: "workflow-state".to_owned(),
+                schema_version: 1,
+                payload: DataValue::Object(BTreeMap::from([
+                    ("phase".to_owned(), DataValue::Text(self.phase.clone())),
+                    (
+                        "terminal".to_owned(),
+                        DataValue::Bool(self.phase == "complete"),
+                    ),
+                ])),
+            })
+        }
+    }
+    
+    impl EnvironmentAdapter for WorkflowSimulator {
+        fn descriptor(&self) -> &EnvironmentDescriptor {
+            &self.descriptor
+        }
+    
+        fn observe(&mut self) -> Result<ObservationFrame, EnvironmentError> {
+            self.frame()
+        }
+    
+        fn execute(
+            &mut self,
+            action: crate::AuthorizedAction,
+        ) -> Result<ActionOutcome, EnvironmentError> {
+            self.descriptor.validate_authorized_action(&action)?;
+    
+            match action.action_id() {
+                "begin" if self.phase == "idle" => self.phase = "active".to_owned(),
+                "finish" if self.phase == "active" => self.phase = "complete".to_owned(),
+                "begin" | "finish" => {
+                    return Err(EnvironmentError::InvalidAction(format!(
+                        "transition {} is not allowed from phase {}",
+                        action.action_id(),
+                        self.phase
+                    )));
+                }
+                unknown => {
+                    return Err(EnvironmentError::InvalidAction(format!(
+                        "unknown action: {unknown}"
+                    )));
+                }
+            }
+    
+            let observation = self.frame()?;
+            Ok(ActionOutcome {
+                action_id: action.action_id().to_owned(),
+                completed: true,
+                observations: vec![observation],
+                feedback: DataValue::Object(BTreeMap::from([(
+                    "phase".to_owned(),
+                    DataValue::Text(self.phase.clone()),
+                )])),
+            })
+        }
+    
+        fn reset(&mut self) -> Result<crate::LifecycleOutcome, EnvironmentError> {
+            self.phase = "idle".to_owned();
+            self.episode_id = "workflow-episode-reset".to_owned();
+            self.sequence = 0;
+            Ok(crate::LifecycleOutcome {
+                episode_id: self.episode_id.clone(),
+            })
+        }
+    }
+    
+    pub fn run() -> Result<(), Box<dyn Error>> {
+        let mut environment = WorkflowSimulator::new();
+        let descriptor = environment.descriptor().clone();
+        descriptor.validate()?;
+    
+        let authorizer = ActionAuthorizer::new(ActionAuthorizationPolicy::new(ActionRisk::Reversible));
+        let mut ledger = ExperienceLedger::default();
+    
+        let mut observation = environment.observe()?;
+        descriptor.validate_observation(&observation)?;
+        ledger.append(
+            observation.episode_id.clone(),
+            ExperienceEvent::Observation(observation.clone()),
+        )?;
+    
+        for action_id in ["begin", "finish"] {
+            let proposal = ActionProposal {
+                action_id: action_id.to_owned(),
+                arguments: DataValue::Object(BTreeMap::new()),
+            };
+            ledger.append(
+                observation.episode_id.clone(),
+                ExperienceEvent::ActionProposed {
+                    action_id: proposal.action_id.clone(),
+                    arguments: proposal.arguments.clone(),
+                },
+            )?;
+    
+            let authorized = authorizer.authorize(&descriptor, proposal)?;
+            let outcome = environment.execute(authorized)?;
+            observation = outcome
+                .observations
+                .first()
+                .cloned()
+                .ok_or("workflow action returned no observation")?;
+            descriptor.validate_observation(&observation)?;
+            ledger.append(
+                observation.episode_id.clone(),
+                ExperienceEvent::ActionCompleted(outcome),
+            )?;
+            ledger.append(
+                observation.episode_id.clone(),
+                ExperienceEvent::Observation(observation.clone()),
+            )?;
+        }
+    
+        println!(
+            "workflow reached phase {:?}; recorded {} experience events",
+            observation.payload.get("phase"),
+            ledger.len()
+        );
+        Ok(())
+    }
+    }
+
+    // ---- demo: representation_discovery_demo ----
+    pub mod representation_discovery_demo {
+    use crate::{
+        propose_representation, DataValue, EvaluationPolicy, FieldMapping, FieldSpec, MappingTransform,
+        RepresentationKind, RepresentationMapping, RepresentationRef, RepresentationRegistry,
+        RepresentationSpec, SchemaDefinition, ValueKind,
+    };
+    use std::error::Error;
+    
+    pub fn run() -> Result<(), Box<dyn Error>> {
+        let training_samples = vec![
+            DataValue::object([
+                ("distance".to_owned(), DataValue::Integer(2)),
+                ("category".to_owned(), DataValue::Text("near".to_owned())),
+            ]),
+            DataValue::object([("distance".to_owned(), DataValue::Number(4.0))]),
+        ];
+    
+        let proposal = propose_representation(
+            "observed-environment-state",
+            1,
+            RepresentationKind::Relational,
+            "A schema inferred from environment observations",
+            "training-observation-batch",
+            vec!["episode:alpha".to_owned(), "episode:beta".to_owned()],
+            &training_samples,
+        )?;
+    
+        let mut registry = RepresentationRegistry::default();
+        registry.register_candidate(proposal.spec.clone())?;
+    
+        let held_out_samples = vec![DataValue::object([(
+            "distance".to_owned(),
+            DataValue::Number(6.0),
+        )])];
+        let evaluation = registry.evaluate_candidate(
+            "observed-environment-state",
+            1,
+            "held-out-observation-batch",
+            &held_out_samples,
+            EvaluationPolicy {
+                minimum_validation_samples: 1,
+                minimum_valid_fraction: 1.0,
+            },
+        )?;
+        if !evaluation.passed {
+            return Err("discovered representation failed held-out evaluation".into());
+        }
+        registry.promote("observed-environment-state", 1)?;
+    
+        let target = RepresentationSpec {
+            id: "normalized-state".to_owned(),
+            version: 1,
+            kind: RepresentationKind::Statistical,
+            schema: SchemaDefinition {
+                id: "normalized-state-schema".to_owned(),
+                version: 1,
+                fields: vec![
+                    FieldSpec {
+                        name: "scaled_distance".to_owned(),
+                        kind: ValueKind::Number,
+                        required: true,
+                    },
+                    FieldSpec {
+                        name: "context".to_owned(),
+                        kind: ValueKind::Text,
+                        required: true,
+                    },
+                ],
+                allow_additional_fields: false,
+            },
+            description: "A second representation with normalized numeric data".to_owned(),
+            training_set_id: "normalization-training-batch".to_owned(),
+            evidence_refs: vec!["normalization-config:1".to_owned()],
+        };
+    
+        let mapping = RepresentationMapping {
+            id: "state-to-normalized-state".to_owned(),
+            version: 1,
+            source: RepresentationRef::from_spec(&proposal.spec),
+            target: RepresentationRef::from_spec(&target),
+            fields: vec![
+                FieldMapping {
+                    source_field: Some("distance".to_owned()),
+                    target_field: "scaled_distance".to_owned(),
+                    transform: MappingTransform::NumericAffine {
+                        scale: 0.1,
+                        offset: 0.0,
+                    },
+                },
+                FieldMapping {
+                    source_field: None,
+                    target_field: "context".to_owned(),
+                    transform: MappingTransform::Constant(DataValue::Text("normalized".to_owned())),
+                },
+            ],
+        };
+    
+        let mapped = mapping.apply(&proposal.spec, &target, &held_out_samples[0])?;
+        println!(
+            "discovered {} fields from {} samples ({} optional); held-out validity {:.0}%",
+            proposal.summary.discovered_field_count,
+            proposal.summary.sample_count,
+            proposal.summary.optional_field_count,
+            evaluation.valid_fraction * 100.0
+        );
+        println!(
+            "promoted representation {}@{} and mapped held-out data to {:?} (source coverage {:.0}%)",
+            proposal.spec.id,
+            proposal.spec.version,
+            mapped.value,
+            mapped.report.source_coverage * 100.0
+        );
+        Ok(())
+    }
+    }
+
+    // ---- demo: simulator_demo ----
+    pub mod simulator_demo {
+    use crate::{
+        ActionAuthorizationPolicy, ActionAuthorizer, ActionDescriptor, ActionOutcome, ActionProposal,
+        ActionRisk, DataValue, EnvironmentAdapter, EnvironmentDescriptor, EnvironmentError,
+        ExperienceEvent, ExperienceLedger, FieldSpec, NumericDeltaModel, ObservationFrame,
+        SchemaDefinition, TransitionSample, ValueKind,
+    };
+    use std::collections::BTreeMap;
+    use std::error::Error;
+    
+    struct ParticleSimulator {
+        descriptor: EnvironmentDescriptor,
+        position: f64,
+        velocity: f64,
+        acceleration: f64,
+        step: u64,
+        observation_sequence: u64,
+    }
+    
+    impl ParticleSimulator {
+        fn new() -> Self {
+            let observation_schema = SchemaDefinition {
+                id: "particle-state".to_owned(),
+                version: 1,
+                fields: vec![
+                    FieldSpec {
+                        name: "position".to_owned(),
+                        kind: ValueKind::Number,
+                        required: true,
+                    },
+                    FieldSpec {
+                        name: "velocity".to_owned(),
+                        kind: ValueKind::Number,
+                        required: true,
+                    },
+                    FieldSpec {
+                        name: "step".to_owned(),
+                        kind: ValueKind::Integer,
+                        required: true,
+                    },
+                ],
+                allow_additional_fields: false,
+            };
+    
+            let action_arguments = SchemaDefinition {
+                id: "advance-arguments".to_owned(),
+                version: 1,
+                fields: Vec::new(),
+                allow_additional_fields: false,
+            };
+    
+            Self {
+                descriptor: EnvironmentDescriptor {
+                    id: "one-dimensional-particle-simulator".to_owned(),
+                    version: "1".to_owned(),
+                    observation_schemas: vec![observation_schema],
+                    actions: vec![ActionDescriptor {
+                        id: "advance".to_owned(),
+                        arguments: action_arguments,
+                        risk: ActionRisk::Reversible,
+                    }],
+                    supports_reset: true,
+                },
+                position: 0.0,
+                velocity: 1.0,
+                acceleration: 0.25,
+                step: 0,
+                observation_sequence: 0,
+            }
+        }
+    
+        fn current_frame(&mut self) -> Result<ObservationFrame, EnvironmentError> {
+            let sequence = self.observation_sequence;
+            self.observation_sequence = self
+                .observation_sequence
+                .checked_add(1)
+                .ok_or_else(|| EnvironmentError::Internal("observation sequence exhausted".into()))?;
+    
+            let payload = DataValue::Object(BTreeMap::from([
+                ("position".to_owned(), DataValue::Number(self.position)),
+                ("velocity".to_owned(), DataValue::Number(self.velocity)),
+                ("step".to_owned(), DataValue::Integer(self.step as i64)),
+            ]));
+    
+            Ok(ObservationFrame {
+                environment_id: self.descriptor.id.clone(),
+                session_id: "demo-session".to_owned(),
+                episode_id: "particle-episode-0".to_owned(),
+                sequence,
+                observed_at_millis: self.step.saturating_mul(1_000),
+                schema_id: "particle-state".to_owned(),
+                schema_version: 1,
+                payload,
+            })
+        }
+    }
+    
+    impl EnvironmentAdapter for ParticleSimulator {
+        fn descriptor(&self) -> &EnvironmentDescriptor {
+            &self.descriptor
+        }
+    
+        fn observe(&mut self) -> Result<ObservationFrame, EnvironmentError> {
+            self.current_frame()
+        }
+    
+        fn execute(
+            &mut self,
+            action: crate::AuthorizedAction,
+        ) -> Result<ActionOutcome, EnvironmentError> {
+            self.descriptor.validate_authorized_action(&action)?;
+            if action.action_id() != "advance" {
+                return Err(EnvironmentError::InvalidAction(format!(
+                    "unsupported action: {}",
+                    action.action_id()
+                )));
+            }
+    
+            self.position += self.velocity;
+            self.velocity += self.acceleration;
+            self.step = self
+                .step
+                .checked_add(1)
+                .ok_or_else(|| EnvironmentError::Internal("simulation step exhausted".into()))?;
+    
+            let observation = self.current_frame()?;
+            Ok(ActionOutcome {
+                action_id: "advance".to_owned(),
+                completed: true,
+                observations: vec![observation],
+                feedback: DataValue::Object(BTreeMap::from([(
+                    "simulated".to_owned(),
+                    DataValue::Bool(true),
+                )])),
+            })
+        }
+    
+        fn reset(&mut self) -> Result<crate::LifecycleOutcome, EnvironmentError> {
+            self.position = 0.0;
+            self.velocity = 1.0;
+            self.step = 0;
+            self.observation_sequence = 0;
+            Ok(crate::LifecycleOutcome {
+                episode_id: "particle-episode-reset".to_owned(),
+            })
+        }
+    }
+    
+    pub fn run() -> Result<(), Box<dyn Error>> {
+        let mut environment = ParticleSimulator::new();
+        let descriptor = environment.descriptor().clone();
+        descriptor.validate()?;
+    
+        let authorizer = ActionAuthorizer::new(ActionAuthorizationPolicy::new(ActionRisk::Reversible));
+        let mut ledger = ExperienceLedger::default();
+        let mut learner = NumericDeltaModel::default();
+    
+        let mut previous = environment.observe()?;
+        descriptor.validate_observation(&previous)?;
+        ledger.append(
+            previous.episode_id.clone(),
+            ExperienceEvent::Observation(previous.clone()),
+        )?;
+    
+        for _ in 0..6 {
+            let proposal = ActionProposal {
+                action_id: "advance".to_owned(),
+                arguments: DataValue::Object(BTreeMap::new()),
+            };
+            ledger.append(
+                previous.episode_id.clone(),
+                ExperienceEvent::ActionProposed {
+                    action_id: proposal.action_id.clone(),
+                    arguments: proposal.arguments.clone(),
+                },
+            )?;
+    
+            let authorized = authorizer.authorize(&descriptor, proposal)?;
+            let outcome = environment.execute(authorized)?;
+            let next = outcome
+                .observations
+                .first()
+                .cloned()
+                .ok_or("simulator action returned no observation")?;
+            descriptor.validate_observation(&next)?;
+    
+            learner.observe_transition(&TransitionSample {
+                action_id: "advance".to_owned(),
+                before: previous.payload.clone(),
+                after: next.payload.clone(),
+            })?;
+    
+            ledger.append(
+                next.episode_id.clone(),
+                ExperienceEvent::ActionCompleted(outcome),
+            )?;
+            ledger.append(
+                next.episode_id.clone(),
+                ExperienceEvent::Observation(next.clone()),
+            )?;
+    
+            let predictions = learner.predict_next("advance", &next.payload)?;
+            if let Some(prediction) = predictions.get("position") {
+                println!(
+                    "step {}: learned next position {:.3} ({} samples, delta stddev {:.3})",
+                    next.sequence,
+                    prediction.predicted_value,
+                    prediction.sample_count,
+                    prediction.delta_standard_deviation
+                );
+            }
+    
+            previous = next;
+        }
+    
+        println!(
+            "recorded {} experience events across {} learned transitions",
+            ledger.len(),
+            learner.transitions_seen()
+        );
+        Ok(())
+    }
+    }
+
+    // ---- demo: world_model_demo ----
+    pub mod world_model_demo {
+    use crate::action::{
+        ActionAuthorizationPolicy, ActionAuthorizer, ActionDescriptor, ActionProposal, ActionRisk,
+    };
+    use crate::environment::EnvironmentDescriptor;
+    use crate::experimentation::{rank_experiments, ExperimentCandidate, ExperimentPolicy};
+    use crate::learning::TransitionSample;
+    use crate::planning::{plan, PlanningConfig};
+    use crate::schema::SchemaDefinition;
+    use crate::value::DataValue;
+    use crate::world_model::{
+        evaluate_ensemble, ActionDeltaModel, ContextualLinearModel, EnsembleWorldModel, PredictiveModel,
+    };
+    use std::error::Error;
+    
+    fn state(position: f64, velocity: f64) -> DataValue {
+        DataValue::object([
+            ("position".to_owned(), DataValue::Number(position)),
+            ("velocity".to_owned(), DataValue::Number(velocity)),
+        ])
+    }
+    
+    fn transition(
+        action_id: &str,
+        position: f64,
+        velocity: f64,
+        next_position: f64,
+        next_velocity: f64,
+    ) -> TransitionSample {
+        TransitionSample {
+            action_id: action_id.to_owned(),
+            before: state(position, velocity),
+            after: state(next_position, next_velocity),
+        }
+    }
+    
+    fn environment() -> EnvironmentDescriptor {
+        let action_schema = SchemaDefinition {
+            id: "empty-action-arguments".to_owned(),
+            version: 1,
+            fields: Vec::new(),
+            allow_additional_fields: false,
+        };
+        EnvironmentDescriptor {
+            id: "toy-dynamics".to_owned(),
+            version: "1".to_owned(),
+            observation_schemas: Vec::new(),
+            actions: vec![
+                ActionDescriptor {
+                    id: "advance".to_owned(),
+                    arguments: action_schema.clone(),
+                    risk: ActionRisk::Reversible,
+                },
+                ActionDescriptor {
+                    id: "boost".to_owned(),
+                    arguments: action_schema,
+                    risk: ActionRisk::Reversible,
+                },
+            ],
+            supports_reset: false,
+        }
+    }
+    
+    pub fn run() -> Result<(), Box<dyn Error>> {
+        let training = vec![
+            transition("advance", 0.0, 1.0, 1.0, 1.0),
+            transition("advance", 2.0, 2.0, 4.0, 2.0),
+            transition("advance", 3.0, 4.0, 7.0, 4.0),
+            transition("advance", 7.0, 3.0, 10.0, 3.0),
+            transition("boost", 0.0, 1.0, 1.0, 2.0),
+            transition("boost", 1.0, 2.0, 3.0, 3.0),
+            transition("boost", 3.0, 3.0, 6.0, 4.0),
+            transition("boost", 6.0, 4.0, 10.0, 5.0),
+        ];
+    
+        let mut statistical = ActionDeltaModel::new("action-delta", 1)?;
+        statistical.fit("training-v1", &training)?;
+        let mut contextual = ContextualLinearModel::new("contextual-ridge", 1, 1e-6)?;
+        contextual.fit("training-v1", &training)?;
+        let held_out = vec![
+            transition("advance", 0.0, 5.0, 5.0, 5.0),
+            transition("boost", 0.0, 5.0, 5.0, 6.0),
+        ];
+        let ensemble = EnsembleWorldModel::new(vec![
+            Box::new(statistical) as Box<dyn PredictiveModel>,
+            Box::new(contextual) as Box<dyn PredictiveModel>,
+        ])?;
+    
+        let evaluation = evaluate_ensemble(&ensemble, "validation-v1", &held_out)?;
+        println!(
+            "held-out RMSE {:.3}; mean predicted stddev {:.3}; calibrated coverage {:?}",
+            evaluation.root_mean_squared_error,
+            evaluation.mean_predicted_std_dev,
+            evaluation.empirical_coverage_95
+        );
+    
+        let environment = environment();
+        let current = state(0.0, 2.0);
+        let candidates = vec![
+            ActionProposal {
+                action_id: "advance".to_owned(),
+                arguments: DataValue::object(std::iter::empty()),
+            },
+            ActionProposal {
+                action_id: "boost".to_owned(),
+                arguments: DataValue::object(std::iter::empty()),
+            },
+        ];
+    
+        let experiments = rank_experiments(
+            &environment,
+            &current,
+            &[
+                ExperimentCandidate {
+                    proposal: candidates[0].clone(),
+                    expected_utility: 1.0,
+                    estimated_cost: 1.0,
+                },
+                ExperimentCandidate {
+                    proposal: candidates[1].clone(),
+                    expected_utility: 1.0,
+                    estimated_cost: 1.2,
+                },
+            ],
+            &ensemble,
+            ExperimentPolicy::default(),
+        )?;
+        if let Some(best) = experiments.ranked.first() {
+            println!(
+                "next experiment: {}; disagreement proxy {:.3}; score {:.3}",
+                best.proposal.action_id, best.information_gain_proxy, best.score
+            );
+        }
+    
+        let authorizer = ActionAuthorizer::new(ActionAuthorizationPolicy::new(ActionRisk::Reversible));
+        let plan = plan(
+            &environment,
+            authorizer,
+            &ensemble,
+            &current,
+            &candidates,
+            PlanningConfig {
+                horizon: 3,
+                beam_width: 4,
+                uncertainty_penalty: 0.2,
+                uncalibrated_prediction_penalty: 2.0,
+            },
+            |predicted| {
+                predicted
+                    .get("position")
+                    .and_then(DataValue::as_f64)
+                    .unwrap_or_default()
+            },
+        )?;
+        println!(
+            "planned {} steps; expected cumulative utility {:.3}; uncertainty {:.3}; first action {}",
+            plan.steps.len(),
+            plan.expected_utility,
+            plan.total_uncertainty,
+            plan.steps
+                .first()
+                .map(|step| step.action.action_id.as_str())
+                .unwrap_or("none")
+        );
+        Ok(())
+    }
+    }
+}
+
+
+// ---- executable entry point ----
 fn main() {
-    if std::env::args().skip(1).any(|arg| arg == "--help" || arg == "-h") {
-        println!("5413 — adaptive learning runtime\n\nUsage:\n  ./5413       Run the autonomous research-cycle demo\n  ./5413 -h    Show this help\n\nBuild:\n  rustc --edition=2021 -O 5413.rs -o 5413\n\nTests:\n  rustc --edition=2021 --test 5413.rs -o 5413-tests && ./5413-tests");
+    let demo = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "autonomous-research".to_owned());
+
+    if demo == "--help" || demo == "-h" {
+        println!(
+            "5413 — adaptive learning runtime\n\nUsage:\n  ./5413 [demo]\n\nDemos:\n  autonomous-research (default)\n  active-exploration\n  experience-journal\n  finite-state\n  representation-discovery\n  simulator\n  world-model\n\nBuild:\n  rustc --edition=2021 -O 5413.rs -o 5413\n\nTests:\n  rustc --edition=2021 --test 5413.rs -o 5413-tests && ./5413-tests"
+        );
         return;
     }
 
-    if let Err(error) = run_autonomous_research_demo() {
+    let result: Result<(), Box<dyn std::error::Error>> = match demo.as_str() {
+        "autonomous-research" | "research" => run_autonomous_research_demo(),
+        "active-exploration" => demos::active_exploration_demo::run(),
+        "experience-journal" => demos::experience_journal_demo::run(),
+        "finite-state" => demos::finite_state_demo::run(),
+        "representation-discovery" => demos::representation_discovery_demo::run(),
+        "simulator" => demos::simulator_demo::run(),
+        "world-model" => demos::world_model_demo::run(),
+        other => {
+            eprintln!("Unknown demo: {other}. Run ./5413 --help for available demos.");
+            std::process::exit(2);
+        }
+    };
+
+    if let Err(error) = result {
         eprintln!("5413 failed: {error}");
         std::process::exit(1);
     }
