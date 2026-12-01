@@ -25443,7 +25443,7 @@ pub mod host {
             };
             for directory in canonical {
                 let path = directory.join(".5413-host.lock");
-                let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+                let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
                     Ok(file) => file,
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                         return Err(HostError::LockHeld(path));
@@ -27268,7 +27268,7 @@ pub mod host {
             let mut host = Host::open(config).unwrap();
             for (episode, start, end) in [("first", 0, 1), ("second", 100, 101)] {
                 let request = format!(
-                    r#"{{"op":"learn","environment":"episode-test","session":"s","episode":"{episode}","request_id":"{episode}-1","input":{{"before":{{"x":{start}}},"action":{{"id":"step"}},"after":{{"x":{end}}}}}}}}"#
+                    r#"{{"op":"learn","environment":"episode-test","session":"s","episode":"{episode}","request_id":"{episode}-1","input":{{"before":{{"x":{start}}},"action":{{"id":"step"}},"after":{{"x":{end}}}}}}}"#
                 );
                 host.handle_json(&request).unwrap();
             }
